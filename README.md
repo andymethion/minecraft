@@ -47,9 +47,12 @@ for creative players only. Chest contents persist per position
 (`chests.dat`) and go to the breaker in survival. The 2x2
 crafting grid is authoritative too: the result slot is derived
 by shaped-pattern matching and clicking it consumes the grid
-ingredients. Known limits: drag and double-click are
-resync-only, and oriented block states use the vanilla
-default-state palette entry.
+ingredients. The 3x3 crafting table works the same way (result
+derived by shaped matching over the full grid; closing the GUI
+returns the ingredients to the player inventory in this build).
+Known limits: drag and double-click are resync-only, and
+oriented block states use the vanilla default-state palette
+entry.
 
 ## Layout
 
@@ -150,10 +153,10 @@ damage, health/hunger, LAN + internet multiplayer with UDP
 discovery, skin/resource-pack compatibility, and the vanilla
 menu/HUD flow.
 
-Planned next: 3x3 crafting-table GUI for vanilla clients,
-projectiles, full model JSON interpretation for packs, End
-dimension, Microsoft account authentication for online mode,
-greedy meshing.
+Planned next: chest GUI in the custom client, projectiles,
+full model JSON interpretation for packs, End dimension,
+Microsoft account authentication for online mode, greedy
+meshing.
 
 ## Tests
 

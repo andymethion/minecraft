@@ -217,6 +217,14 @@ pub enum ServerMessage {
     ChestClose {
         pos: BlockPos,
     },
+    CraftingState {
+        pos: BlockPos,
+        grid: [Option<ItemStack>; 9],
+        result: Option<ItemStack>,
+    },
+    CraftingClose {
+        pos: BlockPos,
+    },
     DimensionChange {
         dimension: i32,
     },
@@ -756,6 +764,24 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.u8(0x98);
             w.blockpos(*pos);
         }
+        ServerMessage::CraftingState { pos, grid, result } => {
+            w.u8(0x99);
+            w.blockpos(*pos);
+            for slot in grid.iter().chain(std::iter::once(result)) {
+                match slot {
+                    Some(s) => {
+                        w.bool_(true);
+                        w.u16(s.block_id);
+                        w.u8(s.count);
+                    }
+                    None => w.bool_(false),
+                }
+            }
+        }
+        ServerMessage::CraftingClose { pos } => {
+            w.u8(0x9a);
+            w.blockpos(*pos);
+        }
     }
     w.buf
 }
@@ -897,6 +923,26 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             ServerMessage::ChestState { pos, slots }
         }
         0x98 => ServerMessage::ChestClose { pos: r.blockpos()? },
+        0x99 => {
+            let pos = r.blockpos()?;
+            let mut read_slot = |r: &mut Reader| -> Result<Option<ItemStack>, String> {
+                Ok(if r.bool_()? {
+                    Some(ItemStack {
+                        block_id: r.u16()?,
+                        count: r.u8()?,
+                    })
+                } else {
+                    None
+                })
+            };
+            let mut grid: [Option<ItemStack>; 9] = [None; 9];
+            for slot in grid.iter_mut() {
+                *slot = read_slot(&mut r)?;
+            }
+            let result = read_slot(&mut r)?;
+            ServerMessage::CraftingState { pos, grid, result }
+        }
+        0x9a => ServerMessage::CraftingClose { pos: r.blockpos()? },
         other => return Err(format!("unknown server message id {other:#x}")),
     })
 }
@@ -1047,6 +1093,18 @@ mod tests {
                 }),
             },
             ServerMessage::ChestClose { pos: BlockPos::new(3, 65, 4) },
+            ServerMessage::CraftingState {
+                pos: BlockPos::new(5, 66, 6),
+                grid: std::array::from_fn(|i| {
+                    if i == 4 {
+                        Some(ItemStack { block_id: 280, count: 2 })
+                    } else {
+                        None
+                    }
+                }),
+                result: Some(ItemStack { block_id: 274, count: 1 }),
+            },
+            ServerMessage::CraftingClose { pos: BlockPos::new(5, 66, 6) },
             ServerMessage::DimensionChange { dimension: -1 },
         ];
         for m in msgs {
