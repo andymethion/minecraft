@@ -294,6 +294,153 @@ fn server_handshake_and_chunks() {
         stream.flush().unwrap();
     }
 
+    // Redstone (creative): build lever -> wire -> lamp on flat-ish
+    // ground near spawn, flip the lever, expect wire+ lamp lit.
+    {
+        use minecraft_common::block as b;
+        use minecraft_common::world::BlockPos;
+        let send_idle = |stream: &mut TcpStream, pos: minecraft_common::Vec3| {
+            let idle = encode_client(&ClientMessage::MoveInput {
+                seq: 950,
+                forward: 0.0,
+                strafe: 0.0,
+                jump: false,
+                sneak: false,
+                sprint: false,
+                fly_up: false,
+                fly_down: false,
+                fly_toggle: false,
+                yaw: 0.0,
+                pitch: 0.0,
+                client_pos: pos,
+            });
+            write_frame(stream, &idle).unwrap();
+            stream.flush().unwrap();
+        };
+        // Try to place `want` at `pos` (face up); returns the last
+        // block id seen for that cell within the attempt window.
+        let try_place = |stream: &mut TcpStream,
+                         pos: BlockPos,
+                         want: u16,
+                         id: u16|
+         -> Option<u16> {
+            send_idle(stream, my_pos);
+            let place = encode_client(&ClientMessage::PlaceBlock {
+                pos,
+                face: 1,
+                block_id: want,
+            });
+            write_frame(stream, &place).unwrap();
+            stream.flush().unwrap();
+            let mut last: Option<u16> = None;
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                match read_frame(stream) {
+                    Ok(Some(frame)) => {
+                        if let ServerMessage::BlockUpdate { pos: p, block_id } =
+                            decode_server(&frame).unwrap()
+                        {
+                            if p == pos {
+                                last = Some(block_id);
+                                if block_id == id {
+                                    // Give a possible prune (AIR) a moment to arrive.
+                                    let extra = std::time::Instant::now()
+                                        + Duration::from_millis(150);
+                                    while std::time::Instant::now() < extra {
+                                        if let Ok(Some(f2)) = read_frame(stream) {
+                                            if let ServerMessage::BlockUpdate { pos: p2, block_id: b2 } =
+                                                decode_server(&f2).unwrap()
+                                            {
+                                                if p2 == pos {
+                                                    last = Some(b2);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => panic!("server closed during redstone setup"),
+                    Err(_) => break,
+                }
+            }
+            if std::env::var("RS_DEBUG").is_ok() { eprintln!("[rs-test] place want={want} at {pos:?} -> last={last:?} my_pos={my_pos:?}"); }
+            last
+        };
+
+        let feet = BlockPos::new(
+            my_pos.x.floor() as i32,
+            my_pos.y.floor() as i32,
+            my_pos.z.floor() as i32,
+        );
+        stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        // Build a flat stone platform row by stacking stone from
+        // the terrain upward in each column, then place
+        // lever/wire/lamp on top. Try several base offsets: trees
+        // or bumps in one spot shouldn't defeat the whole test.
+        let mut built: Option<(BlockPos, BlockPos, BlockPos)> = None;
+        for (ox, oz) in [
+            (2, 0), (-2, 0), (0, 2), (0, -2), (4, 0), (0, 4), (-4, 0), (0, -4), (3, 3), (-3, -3),
+        ] {
+            let base = BlockPos::new(feet.x + ox, feet.y, feet.z + oz);
+            for i in 0..3 {
+                for dy in [-3, -2, -1] {
+                    let _ = try_place(
+                        &mut stream,
+                        BlockPos::new(base.x + i, feet.y + dy, base.z),
+                        b::STONE,
+                        b::STONE,
+                    );
+                }
+            }
+            let lever_pos = BlockPos::new(base.x, feet.y, base.z);
+            let wire_pos = BlockPos::new(base.x + 1, feet.y, base.z);
+            let lamp_pos = BlockPos::new(base.x + 2, feet.y, base.z);
+            if try_place(&mut stream, lever_pos, b::LEVER, b::LEVER) != Some(b::LEVER) {
+                continue;
+            }
+            if try_place(&mut stream, wire_pos, b::REDSTONE_WIRE, b::REDSTONE_WIRE)
+                != Some(b::REDSTONE_WIRE)
+            {
+                continue;
+            }
+            if try_place(&mut stream, lamp_pos, b::REDSTONE_LAMP, b::REDSTONE_LAMP)
+                != Some(b::REDSTONE_LAMP)
+            {
+                continue;
+            }
+            built = Some((lever_pos, wire_pos, lamp_pos));
+            break;
+        }
+        let (lever_pos, wire_pos, lamp_pos) =
+            built.expect("could not build a lever/wire/lamp row near spawn");
+
+
+        // Flip the lever: expect wire powered + lamp lit updates.
+        send_idle(&mut stream, my_pos);
+        let interact = encode_client(&ClientMessage::InteractBlock { pos: lever_pos });
+        write_frame(&mut stream, &interact).unwrap();
+        stream.flush().unwrap();
+        let mut wire_on = false;
+        let mut lamp_on = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(wire_on && lamp_on) && std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::BlockUpdate { pos, block_id } = decode_server(&frame).unwrap() {
+                if pos == wire_pos && block_id == b::REDSTONE_WIRE_ON {
+                    wire_on = true;
+                }
+                if pos == lamp_pos && block_id == b::REDSTONE_LAMP_ON {
+                    lamp_on = true;
+                }
+            }
+        }
+        assert!(wire_on, "wire did not power up after lever flip");
+        assert!(lamp_on, "lamp did not light after lever flip");
+    }
+
     // A second player joins: the first must be told about them (and
     // about their skin placeholder), proving broadcast multiplayer.
     let mut stream2 = TcpStream::connect(addr).unwrap();

@@ -219,6 +219,10 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "tnt_side" | "tnt_top" | "tnt_bottom" => [219, 68, 18, 255],
         "clay" => [159, 164, 177, 255],
         "wool" => [238, 238, 238, 255],
+        "redstone_wire" | "redstone_wire_on" => [0, 0, 0, 0],
+        "redstone_lamp" => [150, 90, 70, 255],
+        "redstone_lamp_on" => [255, 190, 90, 255],
+        "door" => [160, 120, 70, 255],
         "calcite" => [226, 226, 221, 255],
         "polished_calcite" => [218, 218, 212, 255],
         "chiseled_packed_ice" => [138, 183, 230, 255],
@@ -562,6 +566,32 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
             for i in 0..5 {
                 px(&mut img, 16, 12 - i, [180, 170, 150, 255]);
             }
+        }
+        "redstone_wire" | "redstone_wire_on" => {
+            let on = name == "redstone_wire_on";
+            let c: Px = if on { [255, 70, 40, 255] } else { [120, 20, 20, 255] };
+            let w = if on { 4 } else { 3 };
+            let mid = s / 2;
+            rect(&mut img, 0, mid - w, s, w * 2, c);
+            rect(&mut img, mid - w, 0, w * 2, s, c);
+        }
+        "redstone_lamp" | "redstone_lamp_on" => {
+            let on = name == "redstone_lamp_on";
+            let frame: Px = if on { [170, 110, 60, 255] } else { [100, 60, 40, 255] };
+            rect(&mut img, 0, 0, s, 3, frame);
+            rect(&mut img, 0, s - 3, s, 3, frame);
+            rect(&mut img, 0, 0, 3, s, frame);
+            rect(&mut img, s - 3, 0, 3, s, frame);
+            let center: Px = if on { [255, 214, 110, 255] } else { [168, 104, 80, 255] };
+            rect(&mut img, 6, 6, s - 12, s - 12, center);
+        }
+        "door" => {
+            for x in (0..s).step_by(8) {
+                rect(&mut img, x, 0, 1, s, [110, 80, 44, 255]);
+            }
+            rect(&mut img, 10, 4, 12, 10, [40, 34, 28, 255]); // window
+            px(&mut img, 26, 17, [210, 210, 210, 255]); // handle
+            px(&mut img, 26, 18, [210, 210, 210, 255]);
         }
         "clay" => {
             blob(&mut img, &mut rng, [146, 152, 166, 255], 8, 3);

@@ -94,6 +94,7 @@ pub fn canonical_texture_name(path: &str) -> Option<String> {
         "deepslate_top" => "deepslate",
         "dark_oak_planks" => "planks_dark",
         "white_wool" => "wool",
+        "oak_door_bottom" => "door",
         "tnt_bottom" => "tnt_bottom",
         "tnt_side" => "tnt_side",
         other => other,

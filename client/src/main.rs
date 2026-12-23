@@ -449,6 +449,12 @@ struct Game {
     armor_points: u8,
     cursor_stack: Option<ItemStack>,
     furnace_open: Option<FurnaceGuiState>,
+    demo_circuit: bool,
+    demo_placed: bool,
+    demo_corrected: bool,
+    demo_toggled: bool,
+    demo_lever: Option<BlockPos>,
+    demo_at: Option<Instant>,
     edit_name: String,
     edit_hardcore: bool,
     prev_mouse_left: bool,
@@ -697,6 +703,12 @@ impl App {
             armor_points: 0,
             cursor_stack: None,
             furnace_open: None,
+            demo_circuit: false,
+            demo_placed: false,
+            demo_corrected: false,
+            demo_toggled: false,
+            demo_lever: None,
+            demo_at: None,
             edit_name: String::new(),
             edit_hardcore: false,
             prev_mouse_left: false,
@@ -760,6 +772,7 @@ impl App {
                 Ok("telemetry") => game.screen = UiScreen::Telemetry,
                 Ok("friends") => game.screen = UiScreen::Friends,
                 Ok("furnace") => game.shot_flags |= 8,
+                Ok("redstone") => game.demo_circuit = true,
                 Ok("editworld") => {
                     game.worlds = scan_worlds();
                     game.selected_world = Some(0);
@@ -1217,6 +1230,7 @@ impl App {
                 self.game.body.vel = vel;
                 self.game.body.yaw = yaw;
                 self.game.body.pitch = pitch;
+                self.game.demo_corrected = true;
             }
             ServerMessage::PlayerVitals {
                 health,
@@ -1476,6 +1490,18 @@ impl App {
     fn try_place(&mut self) {
         let g = &mut self.game;
         let Some(hit) = g.target_hit else { return };
+        if matches!(
+            g.world.as_ref().map(|w| w.get_block(hit.block)),
+            Some(block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED)
+        ) {
+            if g.gamemode != GameMode::Spectator {
+                if let Some(net) = &g.net {
+                    net.send(&ClientMessage::InteractBlock { pos: hit.block });
+                }
+                g.swing = 1.0;
+            }
+            return;
+        }
         if g.world.as_ref().map(|w| w.get_block(hit.block)) == Some(block::FURNACE) {
             if g.gamemode != GameMode::Spectator {
                 if let Some(net) = &g.net {
@@ -5893,6 +5919,75 @@ impl App {
             });
         }
         self.rebuild_some_chunk_meshes();
+        // Demo redstone circuit (MC_SCREENSHOT_SCENE=redstone):
+        // place lever+wire+lamp on flat ground ahead, then flip it.
+        if self.game.demo_circuit && self.game.connected && self.game.demo_corrected && !self.game.demo_placed {
+            // Build a flat stone platform ahead (stacking from the
+            // terrain up), then lever -> wire -> lamp on top of it.
+            let feet = BlockPos::new(
+                self.game.body.pos.x.floor() as i32,
+                self.game.body.pos.y.floor() as i32,
+                self.game.body.pos.z.floor() as i32,
+            );
+            let fwd = physics::forward_flat(self.game.body.yaw);
+            let col = |step: i32| {
+                (
+                    (feet.x as f32 + fwd.x * step as f32).floor() as i32,
+                    (feet.z as f32 + fwd.z * step as f32).floor() as i32,
+                )
+            };
+            let (c0, c1, c2) = (col(1), col(2), col(3));
+            let lever_pos = BlockPos::new(c0.0, feet.y, c0.1);
+            if let Some(net) = &self.game.net {
+                let eye = self.game.body.eye();
+                let in_reach = |pos: BlockPos| {
+                    let c = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+                    eye.distance(c) <= 5.5
+                };
+                for (cx, cz) in [c0, c1, c2] {
+                    for dy in [-3, -2, -1] {
+                        let pos = BlockPos::new(cx, feet.y + dy, cz);
+                        if in_reach(pos) {
+                            net.send(&ClientMessage::PlaceBlock {
+                                pos,
+                                face: 1,
+                                block_id: block::STONE,
+                            });
+                        }
+                    }
+                }
+                for (pos, id) in [
+                    (lever_pos, block::LEVER),
+                    (BlockPos::new(c1.0, feet.y, c1.1), block::REDSTONE_WIRE),
+                    (BlockPos::new(c2.0, feet.y, c2.1), block::REDSTONE_LAMP),
+                ] {
+                    if in_reach(pos) {
+                        net.send(&ClientMessage::PlaceBlock {
+                            pos,
+                            face: 1,
+                            block_id: id,
+                        });
+                    }
+                }
+            }
+            self.game.demo_lever = Some(lever_pos);
+            self.game.demo_placed = true;
+            self.game.demo_at = Some(Instant::now());
+        }
+        if self.game.demo_circuit
+            && self.game.demo_placed
+            && !self.game.demo_toggled
+            && self
+                .game
+                .demo_at
+                .map(|t| t.elapsed() > Duration::from_millis(700))
+                .unwrap_or(false)
+        {
+            if let (Some(net), Some(pos)) = (&self.game.net, self.game.demo_lever) {
+                net.send(&ClientMessage::InteractBlock { pos });
+            }
+            self.game.demo_toggled = true;
+        }
         self.sync_cursor(&window);
 
         // -- egui pass (state must not alias the GPU fields) --

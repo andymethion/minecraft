@@ -21,7 +21,7 @@ use minecraft_common::protocol::{self, ClientMessage, ServerMessage};
 use minecraft_common::version::TargetVersion;
 use minecraft_common::world::{BlockPos, World};
 use minecraft_common::Vec3;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -133,6 +133,12 @@ pub struct Engine {
     next_id: u32,
     entities: std::collections::HashMap<u32, MobUnit>,
     furnaces: std::collections::HashMap<BlockPos, FurnaceUnit>,
+    wires: HashSet<BlockPos>,
+    components: HashSet<BlockPos>,
+    sources: HashSet<BlockPos>,
+    button_timers: HashMap<BlockPos, u64>,
+    tracked_chunks: HashSet<(i32, i32)>,
+    wire_power: HashMap<BlockPos, u8>,
     next_entity_id: u32,
     tick: u64,
     time_of_day: u32,
@@ -218,6 +224,12 @@ pub fn serve_with_ready(
         next_id: 1,
         entities: std::collections::HashMap::new(),
         furnaces: std::collections::HashMap::new(),
+        wires: HashSet::new(),
+        components: HashSet::new(),
+        sources: HashSet::new(),
+        button_timers: HashMap::new(),
+        tracked_chunks: HashSet::new(),
+        wire_power: HashMap::new(),
         next_entity_id: 10_000,
         tick: 0,
         time_of_day: 1000,
@@ -225,6 +237,19 @@ pub fn serve_with_ready(
         started: Instant::now(),
     };
     engine.load_furnaces();
+    engine.scan_chunk_redstone(0, 0);
+    {
+        let pressed: Vec<BlockPos> = engine
+            .sources
+            .iter()
+            .copied()
+            .filter(|p| engine.world.get_block(*p) == block::BUTTON_PRESSED)
+            .collect();
+        for pos in pressed {
+            engine.world.set_block(pos, block::BUTTON);
+        }
+    }
+    engine.recompute_redstone();
     println!("[server] listening on {addr} (version {}, mode {})", engine.config.version.display(), engine.config.gamemode.label());
     println!("[server] type 'stop', 'save', 'list', 'seed', 'say <msg>'");
 
@@ -707,6 +732,11 @@ impl Engine {
                     self.handle_swap_slots(pid, a, b);
                 }
             }
+            ClientMessage::InteractBlock { pos } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_interact(pid, pos);
+                }
+            }
             ClientMessage::Ping { seq } => {
                 if let Some(pid) = self.conns[idx].player_id {
                     self.send_to_player(pid, ServerMessage::Pong { seq });
@@ -1077,6 +1107,8 @@ impl Engine {
                 self.send_to_player(pid, ServerMessage::FurnaceClose { pos });
             }
         }
+        self.untrack_redstone(pos);
+        self.recompute_redstone();
         if mode == GameMode::Survival {
             let xp = match id {
                 block::COAL_ORE => 3.0,
@@ -1109,6 +1141,13 @@ impl Engine {
             return;
         }
         if !self.world.version.supports_block(block_id) || block_id == block::AIR {
+            return;
+        }
+        // Wire/lever/button are floor-mounted in this build: only on
+        // the top face of a support block.
+        if matches!(block_id, block::REDSTONE_WIRE | block::LEVER | block::BUTTON)
+            && face != 1
+        {
             return;
         }
         if !(0..6).contains(&(face as usize)) {
@@ -1171,6 +1210,8 @@ impl Engine {
         }
         self.world.set_block(pos, block_id);
         self.broadcast(ServerMessage::BlockUpdate { pos, block_id });
+        self.track_redstone(pos, block_id);
+        self.recompute_redstone();
         if mode == GameMode::Survival {
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
@@ -1869,6 +1910,238 @@ impl Engine {
         println!("[server] loaded {} furnace(s)", self.furnaces.len());
     }
 
+
+    fn track_redstone(&mut self, pos: BlockPos, id: u16) {
+        match id {
+            block::REDSTONE_WIRE | block::REDSTONE_WIRE_ON => {
+                self.wires.insert(pos);
+            }
+            block::REDSTONE_LAMP | block::REDSTONE_LAMP_ON | block::DOOR | block::DOOR_OPEN => {
+                self.components.insert(pos);
+            }
+            block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED => {
+                self.sources.insert(pos);
+            }
+            _ => {}
+        }
+    }
+
+    fn untrack_redstone(&mut self, pos: BlockPos) {
+        self.wires.remove(&pos);
+        self.components.remove(&pos);
+        self.sources.remove(&pos);
+        self.button_timers.remove(&pos);
+    }
+
+    fn scan_chunk_redstone(&mut self, cx: i32, cz: i32) {
+        if !self.tracked_chunks.insert((cx, cz)) {
+            return;
+        }
+        let Some(chunk) = self.world.chunk(cx, cz).cloned() else { return };
+        for y in 0..minecraft_common::world::WORLD_HEIGHT {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let id = chunk.get_local(x, y, z);
+                    if id != block::AIR {
+                        self.track_redstone(BlockPos::new(cx * 16 + x, y, cz * 16 + z), id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_interact(&mut self, pid: u32, pos: BlockPos) {
+        let (eye, mode) = match self.player_eye_and_mode(pid) {
+            Some(v) => v,
+            None => return,
+        };
+        if mode == GameMode::Spectator {
+            return;
+        }
+        let id = self.world.get_block(pos);
+        if !matches!(id, block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED) {
+            return;
+        }
+        let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+        let dist = eye.distance(centre);
+        if dist > 6.5 {
+            return;
+        }
+        let hit = physics::raycast(eye, centre - eye, dist + 0.5, |x, y, z| {
+            self.world.get_block(BlockPos::new(x, y, z))
+        });
+        if !matches!(hit, Some(h) if h.block == pos) {
+            return;
+        }
+        match id {
+            block::LEVER => {
+                self.world.set_block(pos, block::LEVER_ON);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::LEVER_ON });
+                self.recompute_redstone();
+            }
+            block::LEVER_ON => {
+                self.world.set_block(pos, block::LEVER);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::LEVER });
+                self.recompute_redstone();
+            }
+            block::BUTTON => {
+                self.world.set_block(pos, block::BUTTON_PRESSED);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::BUTTON_PRESSED });
+                self.button_timers.insert(pos, self.tick);
+                self.recompute_redstone();
+            }
+            block::BUTTON_PRESSED => {
+                // Re-pressing refreshes the timer (vanilla behaviour).
+                self.button_timers.insert(pos, self.tick);
+            }
+            _ => {}
+        }
+    }
+
+    fn tick_redstone_buttons(&mut self) {
+        if self.button_timers.is_empty() {
+            return;
+        }
+        let expired: Vec<BlockPos> = self
+            .button_timers
+            .iter()
+            .filter(|(_, t)| self.tick >= **t + 20)
+            .map(|(p, _)| *p)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for pos in expired {
+            self.button_timers.remove(&pos);
+            if self.world.get_block(pos) == block::BUTTON_PRESSED {
+                self.world.set_block(pos, block::BUTTON);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::BUTTON });
+            }
+        }
+        self.recompute_redstone();
+    }
+
+    /// Recompute the whole redstone network from tracked cells.
+    /// Rules (floor-mounted sources, documented simplification):
+    /// a lever/button powers the block directly below it (15);
+    /// wire on/against a strong block gets 15/14; wire-to-wire
+    /// decay is 1 per cell; lamps and doors are powered by any
+    /// neighbouring strong block or powered wire.
+    fn recompute_redstone(&mut self) {
+        if self.wires.is_empty() && self.sources.is_empty() && self.components.is_empty() {
+            self.wire_power.clear();
+            return;
+        }
+        // Prune unsupported wires/sources (their support was broken).
+        let mut to_break: Vec<BlockPos> = Vec::new();
+        for pos in self.wires.iter().copied() {
+            if !block::is_solid(self.world.get_block(pos.offset(0, -1, 0))) {
+                to_break.push(pos);
+            }
+        }
+        for pos in self.sources.iter().copied() {
+            if !block::is_solid(self.world.get_block(pos.offset(0, -1, 0))) {
+                to_break.push(pos);
+            }
+        }
+        for pos in to_break {
+            self.untrack_redstone(pos);
+            self.world.set_block(pos, block::AIR);
+            self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
+        }
+        // Strongly powered blocks (support under an active floor source).
+        let strong: HashSet<BlockPos> = self
+            .sources
+            .iter()
+            .copied()
+            .filter(|p| matches!(self.world.get_block(*p), block::LEVER_ON | block::BUTTON_PRESSED))
+            .map(|p| p.offset(0, -1, 0))
+            .collect();
+        // Weakly powered blocks: strong blocks weakly power their
+        // six neighbours (this is how a wire on the next block over
+        // receives current from a lever's support block).
+        let mut weak: HashSet<BlockPos> = strong.iter().copied().collect();
+        for b in &strong {
+            for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                weak.insert(b.offset(dx, dy, dz));
+            }
+        }
+        // Wire power BFS.
+        let mut power: HashMap<BlockPos, u8> = HashMap::new();
+        let mut queue: VecDeque<BlockPos> = VecDeque::new();
+        for wire in &self.wires {
+            let mut p = 0u8;
+            if weak.contains(&wire.offset(0, -1, 0)) {
+                p = 15;
+            }
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                if strong.contains(&wire.offset(dx, 0, dz)) {
+                    p = p.max(14);
+                }
+            }
+            if p > 0 {
+                power.insert(*wire, p);
+                queue.push_back(*wire);
+            }
+        }
+        while let Some(pos) = queue.pop_front() {
+            let cur = power[&pos];
+            if cur <= 1 {
+                continue;
+            }
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let n = pos.offset(dx, 0, dz);
+                if self.wires.contains(&n) {
+                    let np = cur - 1;
+                    if power.get(&n).copied().unwrap_or(0) < np {
+                        power.insert(n, np);
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        // Apply wire states.
+        let wire_list: Vec<BlockPos> = self.wires.iter().copied().collect();
+        for pos in wire_list {
+            let want = if power.get(&pos).copied().unwrap_or(0) > 0 {
+                block::REDSTONE_WIRE_ON
+            } else {
+                block::REDSTONE_WIRE
+            };
+            if self.world.get_block(pos) != want {
+                self.world.set_block(pos, want);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: want });
+            }
+        }
+        // Apply lamp/door states.
+        let comps: Vec<BlockPos> = self.components.iter().copied().collect();
+        for pos in comps {
+            let powered = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+                .iter()
+                .any(|(dx, dy, dz)| {
+                    let n = pos.offset(*dx, *dy, *dz);
+                    strong.contains(&n)
+                        || weak.contains(&n)
+                        || (self.wires.contains(&n) && power.get(&n).copied().unwrap_or(0) > 0)
+                });
+            let cur = self.world.get_block(pos);
+            let want = match cur {
+                block::REDSTONE_LAMP | block::REDSTONE_LAMP_ON => {
+                    if powered { block::REDSTONE_LAMP_ON } else { block::REDSTONE_LAMP }
+                }
+                block::DOOR | block::DOOR_OPEN => {
+                    if powered { block::DOOR_OPEN } else { block::DOOR }
+                }
+                _ => continue,
+            };
+            if want != cur {
+                self.world.set_block(pos, want);
+                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: want });
+            }
+        }
+        self.wire_power = power;
+    }
+
     fn tick_simulation(&mut self) {
         let dt = 0.05f32;
         let ids: Vec<u32> = self.players.keys().copied().collect();
@@ -2006,6 +2279,7 @@ impl Engine {
             self.broadcast(m);
         }
         self.tick_entities(dt);
+        self.tick_redstone_buttons();
         self.tick_furnaces();
 
         self.time_of_day = (self.time_of_day + 1) % 24000;
@@ -2048,6 +2322,7 @@ impl Engine {
                 let data = self.world.serialize_chunk(cx, cz);
                 self.send_to_player(pid, ServerMessage::ChunkData { cx, cz, data });
                 self.players.get_mut(&pid).unwrap().sent_chunks.insert((cx, cz));
+                self.scan_chunk_redstone(cx, cz);
             }
             for (cx, cz) in to_unload {
                 self.send_to_player(pid, ServerMessage::ChunkUnload { cx, cz });

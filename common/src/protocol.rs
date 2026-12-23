@@ -91,6 +91,10 @@ pub enum ClientMessage {
         a: u8,
         b: u8,
     },
+    /// Right-click a lever or button at `pos` (server resolves by block type).
+    InteractBlock {
+        pos: BlockPos,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +453,10 @@ pub fn encode_client(msg: &ClientMessage) -> Vec<u8> {
             w.u8(*a);
             w.u8(*b);
         }
+        ClientMessage::InteractBlock { pos } => {
+            w.u8(0x10);
+            w.blockpos(*pos);
+        }
     }
     w.buf
 }
@@ -510,6 +518,7 @@ pub fn decode_client(data: &[u8]) -> Result<ClientMessage, String> {
         0x0D => ClientMessage::OpenFurnace { pos: r.blockpos()? },
         0x0E => ClientMessage::CloseFurnace,
         0x0F => ClientMessage::SwapSlots { a: r.u8()?, b: r.u8()? },
+        0x10 => ClientMessage::InteractBlock { pos: r.blockpos()? },
         other => return Err(format!("unknown client message id {other:#x}")),
     })
 }
@@ -898,6 +907,7 @@ mod tests {
             ClientMessage::OpenFurnace { pos: BlockPos::new(1, 64, 2) },
             ClientMessage::CloseFurnace,
             ClientMessage::SwapSlots { a: 3, b: 40 },
+            ClientMessage::InteractBlock { pos: BlockPos::new(4, 65, 4) },
         ];
         for m in msgs {
             let bytes = encode_client(&m);

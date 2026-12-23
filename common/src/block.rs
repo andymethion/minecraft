@@ -46,6 +46,16 @@ pub const CHISELED_PACKED_ICE: u16 = 35;
 pub const PACKED_ICE_BRICKS: u16 = 36;
 pub const SNOW_BRICKS: u16 = 37;
 pub const WOOL: u16 = 38;
+pub const REDSTONE_WIRE: u16 = 39;
+pub const REDSTONE_WIRE_ON: u16 = 40;
+pub const REDSTONE_LAMP: u16 = 41;
+pub const REDSTONE_LAMP_ON: u16 = 42;
+pub const DOOR: u16 = 43;
+pub const DOOR_OPEN: u16 = 44;
+pub const LEVER: u16 = 45;
+pub const LEVER_ON: u16 = 46;
+pub const BUTTON: u16 = 47;
+pub const BUTTON_PRESSED: u16 = 48;
 
 // Item IDs (non-block items share the stack ID space, >= 1000).
 pub const ITEM_STICK: u16 = 1000;
@@ -169,6 +179,16 @@ pub const DEFS: &[BlockDef] = &[
     d(PACKED_ICE_BRICKS, "minecraft:packed_ice_bricks", "Packed Ice Bricks", true, true, false, 0.9, None, true, "packed_ice_bricks", "packed_ice_bricks", "packed_ice_bricks"),
     d(SNOW_BRICKS, "minecraft:snow_bricks", "Snow Bricks", true, true, false, 0.9, None, true, "snow_bricks", "snow_bricks", "snow_bricks"),
     d(WOOL, "minecraft:white_wool", "White Wool", true, true, false, 0.45, Some(35), false, "wool", "wool", "wool"),
+    d(REDSTONE_WIRE, "minecraft:redstone_wire", "Redstone Wire", false, false, false, 0.0, None, false, "redstone_wire", "redstone_wire", "redstone_wire"),
+    d(REDSTONE_WIRE_ON, "minecraft:redstone_wire", "Redstone Wire (powered)", false, false, false, 0.0, Some(55), false, "redstone_wire_on", "redstone_wire_on", "redstone_wire_on"),
+    d(REDSTONE_LAMP, "minecraft:redstone_lamp", "Redstone Lamp", true, true, false, 0.45, None, false, "redstone_lamp", "redstone_lamp", "redstone_lamp"),
+    d(REDSTONE_LAMP_ON, "minecraft:redstone_lamp", "Redstone Lamp (lit)", true, true, false, 0.45, Some(123), false, "redstone_lamp_on", "redstone_lamp_on", "redstone_lamp_on"),
+    d(DOOR, "minecraft:oak_door", "Oak Door", false, true, false, 0.9, None, false, "door", "door", "door"),
+    d(DOOR_OPEN, "minecraft:oak_door", "Oak Door (open)", false, false, false, 0.9, Some(64), false, "door", "door", "door"),
+    d(LEVER, "minecraft:lever", "Lever", false, false, false, 0.3, None, false, "stone", "stone", "stone"),
+    d(LEVER_ON, "minecraft:lever", "Lever (on)", false, false, false, 0.3, Some(69), false, "stone", "stone", "stone"),
+    d(BUTTON, "minecraft:stone_button", "Stone Button", false, false, false, 0.3, None, false, "stone", "stone", "stone"),
+    d(BUTTON_PRESSED, "minecraft:stone_button", "Stone Button (pressed)", false, false, false, 0.3, Some(143), false, "stone", "stone", "stone"),
     // Items (not placeable blocks): solid=false, tiles resolve to "missing".
     d(ITEM_STICK, "minecraft:stick", "Stick", false, false, false, 0.0, Some(280), false, "missing", "missing", "missing"),
     d(ITEM_WOODEN_PICKAXE, "minecraft:wooden_pickaxe", "Wooden Pickaxe", false, false, false, 0.0, Some(274), false, "missing", "missing", "missing"),
@@ -295,6 +315,11 @@ pub const CREATIVE_PALETTE: &[u16] = &[
     ICE,
     OBSIDIAN,
     WATER,
+    REDSTONE_WIRE,
+    REDSTONE_LAMP,
+    DOOR,
+    LEVER,
+    BUTTON,
 ];
 
 #[cfg(test)]

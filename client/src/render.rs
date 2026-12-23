@@ -207,6 +207,13 @@ pub struct ChunkMeshData {
     pub bounds_max: Vec3,
 }
 
+struct BoxSpec {
+    min: [f32; 3],
+    size: [f32; 3],
+    shear_z: f32,
+    tile: Option<&'static str>,
+}
+
 pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: bool) -> Option<ChunkMeshData> {
     let chunk = world.chunk(cx, cz)?;
     let mut verts: Vec<Vertex> = Vec::new();
@@ -231,84 +238,131 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: 
                 let above = world.get_block(minecraft_common::world::BlockPos::new(wx, y + 1, wz));
                 let height = if is_water && above != block::WATER { 0.875 } else { 1.0 };
 
-                for (fi, face) in FACES.iter().enumerate() {
-                    let np = minecraft_common::world::BlockPos::new(
-                        wx + face.dir.0,
-                        y + face.dir.1,
-                        wz + face.dir.2,
-                    );
-                    let nid = world.get_block(np);
-                    if !face_visible(id, nid) {
-                        continue;
-                    }
-                    // Water surface/bottom subtlety: don't draw the
-                    // underside of a water block against air below a
-                    // ledge twice; the generic rule already handles it.
-                    let tile = block::tile_for_face(def, fi);
-                    let uv = atlas.uv(tile);
-                    let origin = [wx as f32, y as f32, wz as f32];
-                    let start_vert = verts.len() as u32;
-                    let before = indices.len();
-                    let _ = before;
-                    // Push one face with transformed corners.
-                    let eu = (uv[2] - uv[0]) * 0.01;
-                    let ev = (uv[3] - uv[1]) * 0.01;
-                    // Per-vertex ambient occlusion: sample the three
-                    // blocks touching this corner on the outer side
-                    // of the face (classic 0fps voxel AO).
-                    let (u_axis, v_axis): ((i32, i32, i32), (i32, i32, i32)) = match face.dir {
-                        (0, _, 0) => ((1, 0, 0), (0, 0, 1)),
-                        (_, 0, 0) => ((0, 0, 1), (0, 1, 0)),
-                        _ => ((1, 0, 0), (0, 1, 0)),
-                    };
-                    let axis_coord = |corner: [f32; 3], axis: (i32, i32, i32)| -> f32 {
-                        if axis.0 != 0 { corner[0] } else if axis.1 != 0 { corner[1] } else { corner[2] }
-                    };
-                    let occ = |p: minecraft_common::world::BlockPos| {
-                        block::is_opaque(world.get_block(p)) as u32
-                    };
-                    let ao_for = |corner: [f32; 3]| -> f32 {
-                        if !smooth {
-                            return 1.0;
-                        }
-                        let su = if axis_coord(corner, u_axis) < 0.5 { -1 } else { 1 };
-                        let sv = if axis_coord(corner, v_axis) < 0.5 { -1 } else { 1 };
-                        let side1 = np.offset(u_axis.0 * su, u_axis.1 * su, u_axis.2 * su);
-                        let side2 = np.offset(v_axis.0 * sv, v_axis.1 * sv, v_axis.2 * sv);
-                        let corner_cell = np.offset(
-                            u_axis.0 * su + v_axis.0 * sv,
-                            u_axis.1 * su + v_axis.1 * sv,
-                            u_axis.2 * su + v_axis.2 * sv,
+                // Per-block collision/render boxes (vanilla shapes for
+                // redstone components; full cubes for everything else).
+                let cube = |tile: Option<&'static str>| BoxSpec {
+                    min: [0.0, 0.0, 0.0],
+                    size: [1.0, height, 1.0],
+                    shear_z: 0.0,
+                    tile,
+                };
+                let boxes: Vec<BoxSpec> = match id {
+                    block::REDSTONE_WIRE | block::REDSTONE_WIRE_ON => vec![BoxSpec {
+                        min: [0.0, 0.0, 0.0],
+                        size: [1.0, 0.0625, 1.0],
+                        shear_z: 0.0,
+                        tile: None,
+                    }],
+                    block::DOOR => vec![BoxSpec {
+                        min: [0.375, 0.0, 0.0],
+                        size: [0.25, 1.0, 1.0],
+                        shear_z: 0.0,
+                        tile: None,
+                    }],
+                    block::DOOR_OPEN => vec![BoxSpec {
+                        min: [0.0, 0.0, 0.375],
+                        size: [1.0, 1.0, 0.25],
+                        shear_z: 0.0,
+                        tile: None,
+                    }],
+                    block::LEVER | block::LEVER_ON => vec![
+                        BoxSpec {
+                            min: [0.375, 0.0, 0.375],
+                            size: [0.25, 0.25, 0.25],
+                            shear_z: 0.0,
+                            tile: Some("stone"),
+                        },
+                        BoxSpec {
+                            min: [0.46, 0.25, 0.46],
+                            size: [0.08, 0.55, 0.08],
+                            shear_z: if id == block::LEVER_ON { 0.55 } else { -0.55 },
+                            tile: Some("planks"),
+                        },
+                    ],
+                    block::BUTTON | block::BUTTON_PRESSED => vec![BoxSpec {
+                        min: [0.3125, 0.0, 0.25],
+                        size: [0.375, if id == block::BUTTON_PRESSED { 0.0625 } else { 0.125 }, 0.5],
+                        shear_z: 0.0,
+                        tile: Some("stone"),
+                    }],
+                    _ => vec![cube(None)],
+                };
+
+                for boxspec in &boxes {
+                    for (fi, face) in FACES.iter().enumerate() {
+                        let np = minecraft_common::world::BlockPos::new(
+                            wx + face.dir.0,
+                            y + face.dir.1,
+                            wz + face.dir.2,
                         );
-                        let (o1, o2, oc) = (occ(side1), occ(side2), occ(corner_cell));
-                        let level = if o1 == 1 && o2 == 1 { 0 } else { 3 - (o1 + o2 + oc) };
-                        [0.42, 0.62, 0.82, 1.0][level as usize]
-                    };
-                    for (ci, corner) in face.corners.iter().enumerate() {
-                        let pos = [
-                            origin[0] + corner[0],
-                            origin[1] + corner[1] * height,
-                            origin[2] + corner[2],
-                        ];
-                        bmin = bmin.min(Vec3::from(pos));
-                        bmax = bmax.max(Vec3::from(pos));
-                        let (fu, fv) = (UV_FRACS[ci][0], UV_FRACS[ci][1]);
-                        let u = (uv[0] + (uv[2] - uv[0]) * fu).clamp(uv[0] + eu, uv[2] - eu);
-                        let v = (uv[1] + (uv[3] - uv[1]) * fv).clamp(uv[1] + ev, uv[3] - ev);
-                        verts.push(Vertex {
-                            pos,
-                            uv: [u, v],
-                            shade: face.shade * ao_for(*corner),
-                        });
+                        let nid = world.get_block(np);
+                        if !face_visible(id, nid) {
+                            continue;
+                        }
+                        let tile = boxspec.tile.unwrap_or_else(|| block::tile_for_face(def, fi));
+                        let uv = atlas.uv(tile);
+                        let origin = [wx as f32, y as f32, wz as f32];
+                        let start_vert = verts.len() as u32;
+                        let eu = (uv[2] - uv[0]) * 0.01;
+                        let ev = (uv[3] - uv[1]) * 0.01;
+                        // Per-vertex ambient occlusion (classic voxel AO).
+                        let (u_axis, v_axis): ((i32, i32, i32), (i32, i32, i32)) = match face.dir {
+                            (0, _, 0) => ((1, 0, 0), (0, 0, 1)),
+                            (_, 0, 0) => ((0, 0, 1), (0, 1, 0)),
+                            _ => ((1, 0, 0), (0, 1, 0)),
+                        };
+                        let axis_coord = |corner: [f32; 3], axis: (i32, i32, i32)| -> f32 {
+                            if axis.0 != 0 { corner[0] } else if axis.1 != 0 { corner[1] } else { corner[2] }
+                        };
+                        let occ = |p: minecraft_common::world::BlockPos| {
+                            block::is_opaque(world.get_block(p)) as u32
+                        };
+                        let ao_for = |corner: [f32; 3]| -> f32 {
+                            if !smooth {
+                                return 1.0;
+                            }
+                            let su = if axis_coord(corner, u_axis) < 0.5 { -1 } else { 1 };
+                            let sv = if axis_coord(corner, v_axis) < 0.5 { -1 } else { 1 };
+                            let side1 = np.offset(u_axis.0 * su, u_axis.1 * su, u_axis.2 * su);
+                            let side2 = np.offset(v_axis.0 * sv, v_axis.1 * sv, v_axis.2 * sv);
+                            let corner_cell = np.offset(
+                                u_axis.0 * su + v_axis.0 * sv,
+                                u_axis.1 * su + v_axis.1 * sv,
+                                u_axis.2 * su + v_axis.2 * sv,
+                            );
+                            let (o1, o2, oc) = (occ(side1), occ(side2), occ(corner_cell));
+                            let level = if o1 == 1 && o2 == 1 { 0 } else { 3 - (o1 + o2 + oc) };
+                            [0.42, 0.62, 0.82, 1.0][level as usize]
+                        };
+                        for (ci, corner) in face.corners.iter().enumerate() {
+                            let mut pos = [
+                                origin[0] + boxspec.min[0] + corner[0] * boxspec.size[0],
+                                origin[1] + boxspec.min[1] + corner[1] * boxspec.size[1],
+                                origin[2] + boxspec.min[2] + corner[2] * boxspec.size[2],
+                            ];
+                            if boxspec.shear_z != 0.0 {
+                                pos[2] += corner[1] * boxspec.size[1] * boxspec.shear_z;
+                            }
+                            bmin = bmin.min(Vec3::from(pos));
+                            bmax = bmax.max(Vec3::from(pos));
+                            let (fu, fv) = (UV_FRACS[ci][0], UV_FRACS[ci][1]);
+                            let u = (uv[0] + (uv[2] - uv[0]) * fu).clamp(uv[0] + eu, uv[2] - eu);
+                            let v = (uv[1] + (uv[3] - uv[1]) * fv).clamp(uv[1] + ev, uv[3] - ev);
+                            verts.push(Vertex {
+                                pos,
+                                uv: [u, v],
+                                shade: face.shade * ao_for(*corner),
+                            });
+                        }
+                        indices.extend_from_slice(&[
+                            start_vert,
+                            start_vert + 1,
+                            start_vert + 2,
+                            start_vert,
+                            start_vert + 2,
+                            start_vert + 3,
+                        ]);
                     }
-                    indices.extend_from_slice(&[
-                        start_vert,
-                        start_vert + 1,
-                        start_vert + 2,
-                        start_vert,
-                        start_vert + 2,
-                        start_vert + 3,
-                    ]);
                 }
             }
         }
@@ -492,6 +546,13 @@ pub fn block_color(id: u16) -> [u8; 3] {
         block::ITEM_RAW_GOLD => [245, 215, 110],
         block::ITEM_DIAMOND => [95, 242, 232],
         block::ITEM_GOLD_INGOT => [252, 218, 90],
+        block::REDSTONE_WIRE => [160, 30, 30],
+        block::REDSTONE_WIRE_ON => [255, 70, 40],
+        block::REDSTONE_LAMP => [150, 90, 70],
+        block::REDSTONE_LAMP_ON => [255, 190, 90],
+        block::DOOR | block::DOOR_OPEN => [160, 120, 70],
+        block::LEVER | block::LEVER_ON => [128, 128, 128],
+        block::BUTTON | block::BUTTON_PRESSED => [128, 128, 128],
         _ => [255, 0, 255],
     }
 }
