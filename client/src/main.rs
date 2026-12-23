@@ -240,6 +240,19 @@ fn resolve_addr_text(text: &str) -> String {
 // ------------------------------------------------------------------ //
 // Game state
 
+/// Internal framebuffer readback for visual verification
+/// (`MC_SCREENSHOT=/path.png [MC_SCREENSHOT_FRAMES=150]`).
+struct ScreenshotState {
+    path: PathBuf,
+    frames_left: u32,
+    staging: Option<wgpu::Buffer>,
+    result_rx: Option<Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    width: u32,
+    height: u32,
+    padded_row: u32,
+    swap_rb: bool,
+}
+
 struct RemotePlayer {
     username: String,
     pos: Vec3,
@@ -426,6 +439,8 @@ struct App {
     menu_dirty: HashSet<(i32, i32)>,
     menu_gen_queue: Vec<(i32, i32)>,
     menu_time: f32,
+    menu_center: (i32, i32, i32),
+    screenshot: Option<ScreenshotState>,
     last_frame: Instant,
 }
 
@@ -510,6 +525,20 @@ impl App {
             menu_dirty: HashSet::new(),
             menu_gen_queue: Vec::new(),
             menu_time: 0.0,
+            menu_center: (0, 0, 74),
+            screenshot: std::env::var("MC_SCREENSHOT").ok().map(|path| ScreenshotState {
+                path: PathBuf::from(path),
+                frames_left: std::env::var("MC_SCREENSHOT_FRAMES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(150),
+                staging: None,
+                result_rx: None,
+                width: 0,
+                height: 0,
+                padded_row: 0,
+                swap_rb: false,
+            }),
             last_frame: Instant::now(),
         }
     }
@@ -1022,14 +1051,20 @@ impl App {
         if self.menu_world.is_some() {
             return;
         }
+        let (sx, sz, sh) = minecraft_common::worldgen::find_nice_spawn(1337);
+        self.menu_center = (sx, sz, sh);
         self.menu_world = Some(World::new(1337, TargetVersion::Modern264));
+        let (ccx, ccz) = (sx.div_euclid(16), sz.div_euclid(16));
         let mut coords: Vec<(i32, i32)> = Vec::new();
         for dx in -3..=3 {
             for dz in -3..=3 {
-                coords.push((dx, dz));
+                coords.push((ccx + dx, ccz + dz));
             }
         }
-        coords.sort_by_key(|c| (c.0 * c.0 + c.1 * c.1) * 10 + c.0.abs().max(c.1.abs()));
+        coords.sort_by_key(|c| {
+            let (dx, dz) = (c.0 - ccx, c.1 - ccz);
+            (dx * dx + dz * dz) * 10 + dx.abs().max(dz.abs())
+        });
         self.menu_gen_queue = coords;
     }
 
@@ -1068,7 +1103,11 @@ impl App {
                 self.menu_world.as_ref(),
                 &mut self.menu_dirty,
                 &mut self.chunk_meshes,
-                Vec3::new(0.5, 80.0, 0.5),
+                Vec3::new(
+                    self.menu_center.0 as f32 + 0.5,
+                    self.menu_center.2 as f32,
+                    self.menu_center.1 as f32 + 0.5,
+                ),
             );
         }
     }
@@ -1220,7 +1259,8 @@ fn init_gpu(window: Arc<Window>, atlas: Atlas) -> Gpu {
     let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
     let size = window.inner_size();
     let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        // COPY_SRC enables the offscreen readback used by MC_SCREENSHOT.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         format,
         width: size.width.max(1),
         height: size.height.max(1),
@@ -1574,139 +1614,159 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(egui::Color32::from_black_alpha(168)),
+            )
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.86).show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("MINECRAFT").size(52.0).strong());
-                        ui.label(
-                            egui::RichText::new("— RUST EDITION —")
-                                .size(19.0)
-                                .color(egui::Color32::from_rgb(255, 196, 64)),
-                        );
-                        ui.label(
-                            egui::RichText::new(splash_phrases[splash_idx])
-                                .size(14.0)
-                                .color(egui::Color32::YELLOW),
-                        );
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        // Profile column.
-                        ui.group(|ui| {
-                            ui.set_width(210.0);
-                            ui.heading("Profil");
-                            ui.label("Pseudo :");
-                            ui.text_edit_singleline(&mut game.username);
-                            ui.label("Skin (PNG 64×64/64×32) :");
-                            ui.text_edit_singleline(&mut game.skin_text);
-                            if game.skin_text.trim().is_empty() {
-                                ui.small("Skin par défaut (Steve procédural)");
-                            } else {
-                                ui.small("Skin chargé au lancement");
-                            }
-                            ui.separator();
-                            ui.small(format!(
-                                "Édition : {} · protocole {} · packs format {}",
-                                game.version.display(),
-                                game.version.protocol_version(),
-                                game.version.resource_pack_format()
-                            ));
-                        });
-                        // Play column.
-                        ui.group(|ui| {
-                            ui.set_width(330.0);
-                            ui.heading("Jouer");
-                            ui.label("Édition ciblée :");
-                            ui.horizontal(|ui| {
-                                for v in TargetVersion::ALL {
-                                    let selected = game.version == v;
-                                    let fill = if selected {
-                                        egui::Color32::from_rgb(52, 140, 60)
-                                    } else {
-                                        egui::Color32::from_gray(70)
-                                    };
-                                    let btn = egui::Button::new(v.display()).fill(fill).min_size(egui::vec2(92.0, 30.0));
-                                    if ui.add(btn).clicked() {
-                                        game.version = v;
-                                    }
-                                }
-                            });
-                            ui.label("Mode de jeu :");
-                            ui.horizontal_wrapped(|ui| {
-                                for m in GameMode::ALL {
-                                    let selected = game.mode == m;
-                                    let fill = if selected {
-                                        egui::Color32::from_rgb(52, 140, 60)
-                                    } else {
-                                        egui::Color32::from_gray(70)
-                                    };
-                                    let btn = egui::Button::new(m.label()).fill(fill).min_size(egui::vec2(76.0, 28.0));
-                                    if ui.add(btn).clicked() {
-                                        game.mode = m;
-                                        if m != GameMode::Survival {
-                                            game.hardcore = false;
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_enabled(
-                                game.mode == GameMode::Survival,
-                                egui::Checkbox::new(&mut game.hardcore, "Hardcore (mort définitive)"),
+                ui.set_width(560.0);
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.screen_rect().height() * 0.84)
+                    .show(ui, |ui| {
+                        ui.set_width(540.0);
+                        ui.visuals_mut().widgets.inactive.bg_fill = egui::Color32::from_gray(54);
+                        ui.visuals_mut().extreme_bg_color = egui::Color32::from_gray(42);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("MINECRAFT").size(30.0).strong());
+                            ui.label(
+                                egui::RichText::new("— RUST EDITION —")
+                                    .size(15.0)
+                                    .color(egui::Color32::from_rgb(255, 196, 64)),
                             );
-                            ui.label("Serveur :");
-                            ui.text_edit_singleline(&mut game.address);
-                            ui.label("Seed du monde solo :");
-                            ui.text_edit_singleline(&mut game.seed_text);
-                            ui.add_space(4.0);
-                            ui.add_enabled_ui(!game.connecting, |ui| {
-                                let play = egui::Button::new(
-                                    egui::RichText::new("▶  JOUER (SOLO)").size(17.0).strong(),
-                                )
-                                .fill(egui::Color32::from_rgb(58, 160, 70))
-                                .min_size(egui::vec2(300.0, 42.0));
-                                if ui.add(play).clicked() {
-                                    game.pending_solo = true;
-                                }
-                                let conn = egui::Button::new(
-                                    egui::RichText::new("MULTIJOUEUR").size(15.0).strong(),
-                                )
-                                .fill(egui::Color32::from_rgb(62, 70, 84))
-                                .min_size(egui::vec2(300.0, 36.0));
-                                if ui.add(conn).clicked() {
-                                    game.pending_connect = true;
-                                }
-                            });
-                            if ui.button("Scanner les serveurs LAN").clicked() {
-                                game.pending_lan_scan = true;
-                            }
-                            for addr in game.lan_results.clone() {
-                                if ui.button(format!("Serveur LAN : {addr}")).clicked() {
-                                    game.address = addr;
+                            ui.label(
+                                egui::RichText::new(splash_phrases[splash_idx])
+                                    .size(14.0)
+                                    .color(egui::Color32::YELLOW),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Pseudo");
+                            ui.add(egui::TextEdit::singleline(&mut game.username).desired_width(440.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Skin PNG");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut game.skin_text)
+                                    .desired_width(420.0)
+                                    .hint_text("64×64 / 64×32 — vide = défaut"),
+                            );
+                        });
+                        ui.label("Édition ciblée");
+                        ui.horizontal(|ui| {
+                            for v in TargetVersion::ALL {
+                                let selected = game.version == v;
+                                let fill = if selected {
+                                    egui::Color32::from_rgb(52, 140, 60)
+                                } else {
+                                    egui::Color32::from_gray(72)
+                                };
+                                let btn = egui::Button::new(v.display())
+                                    .fill(fill)
+                                    .min_size(egui::vec2(255.0, 28.0));
+                                if ui.add(btn).clicked() {
+                                    game.version = v;
                                 }
                             }
                         });
-                    });
-                    ui.collapsing("Paramètres", |ui| {
-                        ui.add(egui::Slider::new(&mut game.fov_deg, 60.0..=110.0).text("FOV"));
-                        let mut pct = (game.sensitivity / 0.00004) as i32;
-                        if ui
-                            .add(egui::Slider::new(&mut pct, 20..=250).text("Sensibilité souris %"))
-                            .changed()
-                        {
-                            game.sensitivity = (pct as f32) * 0.00004;
+                        ui.small(format!(
+                            "{} · protocole {} · packs format {}",
+                            game.version.display(),
+                            game.version.protocol_version(),
+                            game.version.resource_pack_format()
+                        ));
+                        ui.label("Mode de jeu");
+                        ui.horizontal(|ui| {
+                            for m in GameMode::ALL {
+                                let selected = game.mode == m;
+                                let fill = if selected {
+                                    egui::Color32::from_rgb(52, 140, 60)
+                                } else {
+                                    egui::Color32::from_gray(72)
+                                };
+                                let mlabel = match m {
+                                    GameMode::Survival => "Survie",
+                                    GameMode::Creative => "Créatif",
+                                    GameMode::Adventure => "Aventure",
+                                    GameMode::Spectator => "Spectateur",
+                                };
+                                let btn = egui::Button::new(mlabel)
+                                    .fill(fill)
+                                    .min_size(egui::vec2(126.0, 28.0));
+                                if ui.add(btn).clicked() {
+                                    game.mode = m;
+                                    if m != GameMode::Survival {
+                                        game.hardcore = false;
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_enabled(
+                            game.mode == GameMode::Survival,
+                            egui::Checkbox::new(&mut game.hardcore, "Hardcore (mort définitive)"),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label("Serveur multijoueur");
+                                ui.add(egui::TextEdit::singleline(&mut game.address).desired_width(258.0));
+                            });
+                            ui.vertical(|ui| {
+                                ui.label("Seed du monde solo");
+                                ui.add(egui::TextEdit::singleline(&mut game.seed_text).desired_width(258.0));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!game.connecting, |ui| {
+                            let play = egui::Button::new(
+                                egui::RichText::new("▶  JOUER (SOLO)").size(17.0).strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(58, 160, 70))
+                            .min_size(egui::vec2(500.0, 38.0));
+                            if ui.add(play).clicked() {
+                                game.pending_solo = true;
+                            }
+                            let conn = egui::Button::new(
+                                egui::RichText::new("MULTIJOUEUR").size(15.0).strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(62, 70, 84))
+                            .min_size(egui::vec2(500.0, 32.0));
+                            if ui.add(conn).clicked() {
+                                game.pending_connect = true;
+                            }
+                        });
+                        if ui.button("Scanner les serveurs LAN").clicked() {
+                            game.pending_lan_scan = true;
                         }
-                        ui.add(egui::Slider::new(&mut game.render_distance, 2..=10).text("Distance de rendu (chunks)"));
-                        ui.checkbox(&mut game.debug, "Overlay debug en jeu (F3)");
+                        for addr in game.lan_results.clone() {
+                            if ui.button(format!("Serveur LAN : {addr}")).clicked() {
+                                game.address = addr;
+                            }
+                        }
+                        if !game.status.is_empty() {
+                            ui.colored_label(egui::Color32::YELLOW, &game.status);
+                        }
+                        ui.collapsing("Paramètres", |ui| {
+                            ui.add(egui::Slider::new(&mut game.fov_deg, 60.0..=110.0).text("FOV"));
+                            let mut pct = (game.sensitivity / 0.00004) as i32;
+                            if ui
+                                .add(egui::Slider::new(&mut pct, 20..=250).text("Sensibilité souris %"))
+                                .changed()
+                            {
+                                game.sensitivity = (pct as f32) * 0.00004;
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut game.render_distance, 2..=10)
+                                    .text("Distance de rendu (chunks)"),
+                            );
+                            ui.checkbox(&mut game.debug, "Overlay debug en jeu (F3)");
+                        });
+                        ui.separator();
+                        ui.small(format!("Resource pack : {}", game.pack_name));
+                        ui.small("Dépose un pack (ex. Faithful 32× .zip) dans ./resourcepacks/ : il remplacera l'atlas 32× intégré au prochain lancement.");
+                        ui.small("Contrôles : ZQSD + souris · Espace sauter (double-tap = voler) · E inventaire · T chat · Échap menu · F3 debug");
                     });
-                    ui.separator();
-                    ui.small(format!("Resource pack : {}", game.pack_name));
-                    ui.small("Dépose un pack (ex. Faithful 32× .zip) dans ./resourcepacks/ : il remplacera l'atlas 32× intégré au prochain lancement.");
-                    ui.small("Contrôles : ZQSD + souris · Espace sauter (double-tap = voler) · E inventaire · T chat · Échap menu · F3 debug");
-                    if !game.status.is_empty() {
-                        ui.colored_label(egui::Color32::YELLOW, &game.status);
-                    }
-                });
             });
         return;
     }
@@ -1726,37 +1786,34 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
         );
     }
 
-    // Debug readout.
+    // Debug readout (dark panel: readable over bright sky).
     if game.debug {
         let pos = game.body.pos;
-        let target = game
-            .target_hit
-            .map(|h| format!("{} ({})", describe_block(h.block), block::def(minecraft_block_at(game, h.block)).map(|d| d.display).unwrap_or("?")))
-            .unwrap_or_else(|| "—".into());
-        let _ = target;
         egui::Area::new(egui::Id::new("debug"))
             .anchor(egui::Align2::LEFT_TOP, [10.0, 10.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Minecraft Rust v1 · {:.0} fps · ping {} ms",
-                    game.fps,
-                    game.ping_ms.map(|p| p.to_string()).unwrap_or_else(|| "—".into())
-                ));
-                ui.label(format!("XYZ: {:.2} / {:.2} / {:.2}", pos.x, pos.y, pos.z));
-                ui.label(format!(
-                    "Mode: {} · {} · {}",
-                    game.gamemode.label(),
-                    game.version.display(),
-                    if game.hardcore_world { "HARDCORE" } else { "normal" }
-                ));
-                if let Some(hit) = game.target_hit {
-                    let id = minecraft_block_at(game, hit.block);
-                    let name = block::def(id).map(|d| d.display).unwrap_or("?");
-                    ui.label(format!("Target: {name} @ {:?}", hit.block));
-                }
-                if let Some((_, _, progress)) = game.mining {
-                    ui.label(format!("Mining: {:.0}%", progress * 100.0));
-                }
+                ui.group(|ui| {
+                    ui.label(format!(
+                        "Minecraft Rust v1 · {:.0} fps · ping {} ms",
+                        game.fps,
+                        game.ping_ms.map(|p| p.to_string()).unwrap_or_else(|| "—".into())
+                    ));
+                    ui.label(format!("XYZ: {:.2} / {:.2} / {:.2}", pos.x, pos.y, pos.z));
+                    ui.label(format!(
+                        "Mode: {} · {} · {}",
+                        game.gamemode.label(),
+                        game.version.display(),
+                        if game.hardcore_world { "HARDCORE" } else { "normal" }
+                    ));
+                    if let Some(hit) = game.target_hit {
+                        let id = minecraft_block_at(game, hit.block);
+                        let name = block::def(id).map(|d| d.display).unwrap_or("?");
+                        ui.label(format!("Target: {name} @ ({}, {}, {})", hit.block.x, hit.block.y, hit.block.z));
+                    }
+                    if let Some((_, _, progress)) = game.mining {
+                        ui.label(format!("Mining: {:.0}%", progress * 100.0));
+                    }
+                });
             });
     }
 
@@ -1764,9 +1821,11 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
     egui::Area::new(egui::Id::new("chat"))
         .anchor(egui::Align2::LEFT_BOTTOM, [10.0, -86.0])
         .show(ctx, |ui| {
+            ui.group(|ui| {
             for (sender, text) in game.chat.iter().rev().take(8).rev() {
-                ui.label(format!("<{sender}> {text}"));
+                ui.label(egui::RichText::new(format!("<{sender}> {text}")).color(egui::Color32::WHITE));
             }
+            });
             if game.chat_open {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut game.chat_text)
@@ -1795,8 +1854,10 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                     for i in 0..10 {
                         htxt.push(if i < hearts { '♥' } else { '♡' });
                     }
-                    ui.label(egui::RichText::new(htxt).color(egui::Color32::RED).size(15.0));
-                    ui.label(format!("Hunger {}", game.hunger));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(htxt).color(egui::Color32::RED).size(21.0));
+                        ui.label(egui::RichText::new(format!("Hunger {}", game.hunger)).strong().color(egui::Color32::WHITE));
+                    });
                 }
                 ui.horizontal(|ui| {
                     for i in 0..9 {
@@ -1808,7 +1869,7 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                                 let c = render::block_color(s.block_id);
                                 (format!("{name}\n×{}", s.count), egui::Color32::from_rgb(c[0], c[1], c[2]))
                             }
-                            None => ("—".to_string(), egui::Color32::from_gray(70)),
+                            None => ("·".to_string(), egui::Color32::from_gray(38)),
                         };
                         let stroke = if selected {
                             egui::Stroke::new(2.5_f32, egui::Color32::YELLOW)
@@ -1817,9 +1878,8 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                         };
                         let btn = egui::Button::new(egui::RichText::new(label).size(10.0))
                             .fill(col)
-                            .stroke(stroke)
-                            .min_size(egui::vec2(52.0, 40.0));
-                        if ui.add(btn).clicked() {
+                            .stroke(stroke);
+                        if ui.add_sized([52.0, 40.0], btn).clicked() {
                             game.inventory.selected = i;
                             if let Some(net) = &game.net {
                                 net.send(&ClientMessage::SelectSlot { slot: i as u8 });
@@ -1913,10 +1973,6 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                 }
             });
     }
-}
-
-fn describe_block(p: BlockPos) -> String {
-    format!("@ {} {} {}", p.x, p.y, p.z)
 }
 
 fn minecraft_block_at(game: &Game, pos: BlockPos) -> u16 {
@@ -2065,13 +2121,71 @@ fn prebuilt_pack_info() -> ResourcePackInfo {
 }
 
 impl App {
+    fn poll_screenshot(&mut self) {
+        let Some(shot) = &mut self.screenshot else { return };
+        let Some(rx) = &shot.result_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                let (path, width, height, padded, swap, staging) = (
+                    shot.path.clone(),
+                    shot.width,
+                    shot.height,
+                    shot.padded_row,
+                    shot.swap_rb,
+                    shot.staging.take().unwrap(),
+                );
+                let slice = staging.slice(..);
+                let mapped = slice.get_mapped_range();
+                let mut rgba: Vec<u8> = Vec::with_capacity((width * height * 4) as usize);
+                for row in 0..height as usize {
+                    let start = row * padded as usize;
+                    let row_bytes = &mapped[start..start + width as usize * 4];
+                    if swap {
+                        for px in row_bytes.chunks_exact(4) {
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                        }
+                    } else {
+                        rgba.extend_from_slice(row_bytes);
+                    }
+                }
+                drop(mapped);
+                staging.unmap();
+                match image::RgbaImage::from_raw(width, height, rgba) {
+                    Some(img) => {
+                        img.save(&path).expect("write screenshot PNG");
+                        eprintln!("[client] screenshot saved to {}", path.display());
+                    }
+                    None => eprintln!("[client] screenshot buffer size mismatch"),
+                }
+                std::process::exit(0);
+            }
+            Ok(Err(e)) => {
+                eprintln!("[client] screenshot map failed: {e}");
+                self.screenshot = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.screenshot = None;
+            }
+        }
+    }
+
     fn frame(&mut self) {
         let Some(window) = self.window.clone() else { return };
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
         self.menu_time += dt;
+        if let Some(shot) = &mut self.screenshot {
+            shot.frames_left = shot.frames_left.saturating_sub(1);
+        }
         self.game.fps = self.game.fps * 0.9 + (1.0 / dt.max(1e-4)) * 0.1;
+        if self.screenshot.is_some() {
+            if let Some(gpu) = &self.gpu {
+                gpu.device.poll(wgpu::Maintain::Poll);
+            }
+            self.poll_screenshot();
+        }
 
         self.process_actions();
         if !self.game.connected {
@@ -2116,11 +2230,20 @@ impl App {
         let depth = gpu.depth_view().clone();
 
         // Camera + uniforms.
+        let menu_target = {
+            let (mx, mz, mh) = self.menu_center;
+            let surf = self
+                .menu_world
+                .as_ref()
+                .map(|w| w.surface_y(mx, mz))
+                .unwrap_or(mh);
+            Vec3::new(mx as f32 + 0.5, surf as f32 + 1.6, mz as f32 + 0.5)
+        };
         let mut eye = if self.game.connected {
             self.game.body.eye()
         } else {
-            let a = self.menu_time * 0.045;
-            Vec3::new(a.sin() * 22.0, 92.0, a.cos() * 22.0)
+            let a = self.menu_time * 0.035;
+            menu_target + Vec3::new(a.sin() * 28.0, 11.0, a.cos() * 28.0)
         };
         if self.game.connected && self.game.body.on_ground {
             let bob = self.game.bob_phase;
@@ -2146,11 +2269,11 @@ impl App {
         let dir = if self.game.connected {
             physics::look_dir(self.game.body.yaw, self.game.body.pitch)
         } else {
-            (Vec3::new(0.5, 74.0, 0.5) - eye).normalize_or_zero()
+            (menu_target - eye).normalize_or_zero()
         };
         let aspect = gpu.config.width as f32 / gpu.config.height.max(1) as f32;
         let proj = render::perspective_webgpu(
-            self.game.fov_current.to_radians(),
+            if self.game.connected { self.game.fov_current } else { 68.0 }.to_radians(),
             aspect,
             0.1,
             1000.0,
@@ -2422,8 +2545,56 @@ impl App {
             gpu.egui_renderer.free_texture(id);
         }
 
+        // Screenshot readback: copy the finished frame before submit.
+        let mut shot_just_copied = false;
+        if let Some(shot) = &mut self.screenshot {
+            if shot.frames_left == 0 && shot.staging.is_none() && shot.result_rx.is_none() {
+                let (w, h) = (gpu.config.width, gpu.config.height);
+                let padded = ((w * 4 + 255) / 256) * 256;
+                let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("screenshot-staging"),
+                    size: (padded * h) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &frame.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                shot.width = w;
+                shot.height = h;
+                shot.padded_row = padded;
+                shot.swap_rb = format!("{:?}", gpu.config.format).contains("Bgra");
+                shot.staging = Some(staging);
+                shot_just_copied = true;
+            }
+        }
+
         gpu.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+
+        if shot_just_copied {
+            let shot = self.screenshot.as_mut().unwrap();
+            let staging = shot.staging.as_ref().unwrap();
+            let (tx, rx) = channel();
+            staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            shot.result_rx = Some(rx);
+        }
     }
 
     fn ensure_remote_visuals_for(

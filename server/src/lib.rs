@@ -640,7 +640,12 @@ impl Engine {
         let is_owner = self.config.owner.as_ref().map(|o| o.eq_ignore_ascii_case(&name)).unwrap_or(false);
         let is_op = is_owner || self.ops.contains(&name.to_lowercase());
         let mut body = Body::new(spawn);
-        body.yaw = 0.0;
+        body.yaw = minecraft_common::worldgen::spawn_yaw(
+            self.world.seed,
+            spawn.x.floor() as i32,
+            spawn.z.floor() as i32,
+        );
+        let spawn_yaw = body.yaw;
 
         let player = Player {
             id: player_id,
@@ -698,6 +703,15 @@ impl Engine {
         for m in existing {
             self.send_conn(idx, m);
         }
+        self.send_conn(
+            idx,
+            ServerMessage::Correction {
+                pos: spawn,
+                vel: Vec3::ZERO,
+                yaw: spawn_yaw,
+                pitch: 0.0,
+            },
+        );
         self.broadcast_except(
             player_id,
             ServerMessage::PlayerJoined {
@@ -705,7 +719,7 @@ impl Engine {
                 username: name.clone(),
                 skin_png,
                 pos: spawn,
-                yaw: 0.0,
+                yaw: spawn_yaw,
             },
         );
         self.broadcast_system(&format!("{name} joined the game"));

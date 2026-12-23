@@ -407,15 +407,6 @@ pub fn raycast<F: Fn(i32, i32, i32) -> u16>(
         t_max(origin.z, pos.z, sz, dir.z),
     );
 
-    // The starting voxel itself (eye inside a block in spectator).
-    let id0 = get(pos.x, pos.y, pos.z);
-    if id0 != block::AIR && !block::is_fluid(id0) {
-        return Some(RayHit {
-            block: pos,
-            face: block::FACE_UP,
-            distance: 0.0,
-        });
-    }
 
     let mut t = 0.0f32;
     let mut face = block::FACE_UP;

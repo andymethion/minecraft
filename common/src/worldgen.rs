@@ -113,6 +113,80 @@ pub enum ColumnKind {
     Hot,
 }
 
+/// Find a pleasant spawn/meadow spot near the origin: temperate
+/// climate, dry land at a moderate elevation. Used for player spawn
+/// and for the launcher panorama viewpoint so the first thing anyone
+/// sees is grass and hills, not frozen ocean. Returns (x, z, surface_y).
+pub fn find_nice_spawn(seed: i64) -> (i32, i32, i32) {
+    for ring in 0..40i32 {
+        let r = ring * 16;
+        let mut candidates: Vec<(i32, i32)> = Vec::new();
+        if ring == 0 {
+            candidates.push((0, 0));
+        } else {
+            let mut x = -r;
+            while x <= r {
+                candidates.push((x, -r));
+                candidates.push((x, r));
+                x += 16;
+            }
+            let mut z = -r + 16;
+            while z < r {
+                candidates.push((-r, z));
+                candidates.push((r, z));
+                z += 16;
+            }
+        }
+        for (x, z) in candidates {
+            // Require a homogeneous temperate neighbourhood so the
+            // spawn vista (and launcher panorama) is grass, not a
+            // biome boundary a few blocks away.
+            let homogeneous = [(0, 0), (24, 0), (-24, 0), (0, 24), (0, -24)]
+                .iter()
+                .all(|(dx, dz)| matches!(column_kind(seed, x + dx, z + dz), ColumnKind::Temperate));
+            if !homogeneous {
+                continue;
+            }
+            let h = terrain_height(seed, x, z);
+            if ((SEA_LEVEL + 4)..=(SEA_LEVEL + 22)).contains(&h) {
+                return (x, z, h);
+            }
+        }
+    }
+    (0, 0, terrain_height(seed, 0, 0))
+}
+
+/// Choose an initial view yaw (radians, our convention) at a spawn
+/// column: prefer a direction whose terrain ~10 blocks ahead is dry
+/// land at a similar height, so the first view is a vista rather
+/// than a dirt wall one block away.
+pub fn spawn_yaw(seed: i64, x: i32, z: i32) -> f32 {
+    let here = terrain_height(seed, x, z);
+    let mut best_yaw = 0.0f32;
+    let mut best_score = f32::MAX;
+    for i in 0..16 {
+        let yaw = (i as f32) * std::f32::consts::TAU / 16.0;
+        let dx = (-yaw.sin() * 10.0).round() as i32;
+        let dz = (-yaw.cos() * 10.0).round() as i32;
+        let (ex, ez) = (x + dx, z + dz);
+        let eh = terrain_height(seed, ex, ez);
+        let mut score = (eh - here).unsigned_abs() as f32;
+        if eh <= SEA_LEVEL + 1 {
+            score += 30.0; // water ahead: deprioritise, don't forbid
+        }
+        if !matches!(column_kind(seed, ex, ez), ColumnKind::Temperate) {
+            score += 10.0;
+        }
+        // Gentle downhill views read best.
+        score += (eh - here).max(0) as f32 * 0.5;
+        if score < best_score {
+            best_score = score;
+            best_yaw = yaw;
+        }
+    }
+    best_yaw
+}
+
 pub fn column_kind(seed: i64, x: i32, z: i32) -> ColumnKind {
     let t = temperature(seed, x, z);
     if t < -0.42 {
@@ -289,6 +363,18 @@ mod tests {
         assert_eq!(a.serialize(), b.serialize());
         let c = generate_chunk(43, TargetVersion::Modern264, 3, -2);
         assert_ne!(a.serialize(), c.serialize());
+    }
+
+    #[test]
+    fn nice_spawn_is_temperate_and_dry() {
+        for seed in [1i64, 42, 1337, -99, 2026] {
+            let (x, z, h) = find_nice_spawn(seed);
+            assert!(
+                matches!(column_kind(seed, x, z), ColumnKind::Temperate),
+                "seed {seed} spawn at {x},{z} not temperate"
+            );
+            assert!(h > SEA_LEVEL + 2, "seed {seed} spawn underwater");
+        }
     }
 
     #[test]

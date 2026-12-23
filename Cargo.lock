@@ -1170,6 +1170,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam",
+ "image",
  "minecraft-common",
  "minecraft-server",
  "pollster",

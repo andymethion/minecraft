@@ -244,9 +244,10 @@ impl World {
     }
 
     pub fn spawn_point(&mut self) -> glam::Vec3 {
-        let h = worldgen::terrain_height(self.seed, 0, 0);
-        let y = if h < SEA_LEVEL + 1 { SEA_LEVEL + 2 } else { h + 2 };
-        glam::Vec3::new(0.5, y as f32, 0.5)
+        let (x, z, h) = worldgen::find_nice_spawn(self.seed);
+        self.ensure_chunk(x.div_euclid(16), z.div_euclid(16));
+        let y = self.surface_y(x, z).max(h);
+        glam::Vec3::new(x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5)
     }
 
     pub fn serialize_chunk(&mut self, cx: i32, cz: i32) -> Vec<u8> {
@@ -324,6 +325,41 @@ mod tests {
         assert_eq!(back.get_local(15, 200, 3), GLOWSTONE);
         assert_eq!(back.get_local(3, 64, 9), GRASS_BLOCK);
         assert_eq!(back.get_local(1, 1, 1), AIR);
+    }
+
+    #[test]
+    fn spawn_is_not_inside_a_block() {
+        for seed in [42i64, 1337, 7, 2026] {
+            let mut w = World::new(seed, TargetVersion::Modern264);
+            let spawn = w.spawn_point();
+            let feet = BlockPos::new(spawn.x.floor() as i32, spawn.y.floor() as i32, spawn.z.floor() as i32);
+            let below = w.get_block(feet.offset(0, -1, 0));
+            assert!(
+                crate::block::is_solid(below) || feet.y == 0,
+                "seed {seed}: nothing solid under feet at {feet:?} (below={below})"
+            );
+            let eye_block = w.get_block(BlockPos::new(
+                spawn.x.floor() as i32,
+                (spawn.y + crate::physics::PLAYER_EYE).floor() as i32,
+                spawn.z.floor() as i32,
+            ));
+            assert!(
+                !crate::block::is_solid(eye_block),
+                "seed {seed}: eye inside solid block {eye_block} at spawn {spawn:?}"
+            );
+            // And it stays out of the ground after settling physics.
+            let mut body = crate::physics::Body::new(spawn);
+            for _ in 0..120 {
+                crate::physics::step(&w, &mut body, 0.05, true);
+            }
+            assert!(body.on_ground, "seed {seed}: body never lands at spawn");
+            let feet2 = BlockPos::new(body.pos.x.floor() as i32, body.pos.y.floor() as i32, body.pos.z.floor() as i32);
+            let block_at_feet = w.get_block(feet2);
+            assert!(
+                !crate::block::is_solid(block_at_feet),
+                "seed {seed}: settled body sunk into block {block_at_feet} at {body:?}"
+            );
+        }
     }
 
     #[test]

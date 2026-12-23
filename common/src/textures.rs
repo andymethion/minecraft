@@ -202,7 +202,7 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "sand" => [219, 207, 163, 255],
         "gravel" => [128, 124, 124, 255],
         "glass" => [205, 232, 242, 26],
-        "water" => [46, 88, 214, 196],
+        "water" => [46, 88, 214, 158],
         "lava" => [224, 96, 18, 255],
         "bedrock" => [70, 70, 70, 255],
         "bricks" => [150, 97, 83, 255],
@@ -239,8 +239,14 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
 
     // ---- structured detail ----
     match name {
-        "stone" | "coal_ore" | "iron_ore" | "gold_ore" | "diamond_ore" => {
+        "stone" => {
             stone_overlay(&mut img, &mut rng, [96, 96, 96, 255], [150, 150, 150, 255]);
+        }
+        "coal_ore" | "iron_ore" | "gold_ore" | "diamond_ore" => {
+            stone_overlay(&mut img, &mut rng, [96, 96, 96, 255], [150, 150, 150, 255]);
+            match name {
+                                        _ => ore_overlay(&mut img, &mut rng, [80, 230, 225, 255], [200, 255, 250, 255]),
+            }
         }
         "deepslate" => {
             stone_overlay(&mut img, &mut rng, [52, 52, 64, 255], [96, 96, 110, 255]);
@@ -375,8 +381,10 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "leaves" => {
             for cy in 0..(s / 4) {
                 for cx in 0..(s / 4) {
-                    if rng.chance(10) {
-                        rect(&mut img, cx * 4, cy * 4, 3, 3, [0, 0, 0, 0]);
+                    if rng.chance(3) {
+                        rect(&mut img, cx * 4 + 1, cy * 4 + 1, 2, 2, [0, 0, 0, 0]);
+                    } else if rng.chance(18) {
+                        rect(&mut img, cx * 4, cy * 4, 4, 4, [34, 76, 18, 255]);
                     } else {
                         let g = 0.8 + rng.range(50) as f32 / 100.0;
                         rect(&mut img, cx * 4, cy * 4, 4, 4, vary([56, 120, 32, 255], g));
@@ -435,11 +443,11 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
                 for x in 0..s {
                     let w = ((x as f32 * 0.35) + (y as f32 * 0.8)).sin();
                     if w > 0.75 {
-                        px(&mut img, x, y, [96, 142, 240, 200]);
+                        px(&mut img, x, y, [96, 142, 240, 170]);
                     }
                 }
             }
-            blob(&mut img, &mut rng, [70, 118, 232, 196], 6, 3);
+            blob(&mut img, &mut rng, [70, 118, 232, 158], 6, 3);
         }
         "lava" => {
             blob(&mut img, &mut rng, [246, 140, 30, 255], 12, 4);
@@ -583,10 +591,6 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
             }
             blob(&mut img, &mut rng, [116, 166, 218, 255], 5, 2);
         }
-        "coal_ore" => ore_overlay(&mut img, &mut rng, [28, 28, 28, 255], [70, 70, 70, 255]),
-        "iron_ore" => ore_overlay(&mut img, &mut rng, [216, 175, 147, 255], [242, 210, 180, 255]),
-        "gold_ore" => ore_overlay(&mut img, &mut rng, [252, 238, 75, 255], [255, 250, 180, 255]),
-        "diamond_ore" => ore_overlay(&mut img, &mut rng, [80, 230, 225, 255], [200, 255, 250, 255]),
         _ => {}
     }
     img
