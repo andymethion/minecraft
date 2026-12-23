@@ -164,33 +164,35 @@ impl Skin {
         let shoes = [110, 110, 110];
         // Classic layout is 64x32; we emit 64x64 with left limbs
         // mirroring right (modern=true tells the renderer both exist).
+        // Paint every face of each part box (not just the front), so
+        // models/previews/first-person arms never show holes.
+        macro_rules! fill_part {
+            ($ox:expr, $oy:expr, $pw:expr, $pd:expr, $ph:expr, $c:expr) => {
+                fill!($ox, $oy, 2 * ($pw + $pd), $pd + $ph, $c)
+            };
+        }
         // Head (base) + hat layer copy.
         for layer in [0u32, 32] {
-            fill!(8, 8 + layer, 8, 8, skin_tone); // face
+            fill_part!(0, layer, 8, 8, 8, skin_tone);
+            fill!(8, layer, 8, 8, hair); // top
+            fill!(24, 8 + layer, 8, 8, hair); // back
             fill!(8, 8 + layer, 8, 2, hair); // fringe
+            fill!(0, 8 + layer, 8, 2, hair); // side hairlines
+            fill!(16, 8 + layer, 8, 2, hair);
             put!(10, 12 + layer, [255, 255, 255]);
             put!(11, 12 + layer, [40, 60, 160]);
             put!(13, 12 + layer, [255, 255, 255]);
             put!(14, 12 + layer, [40, 60, 160]);
-            fill!(0, 8 + layer, 8, 8, skin_tone); // right side of head
-            fill!(16, 8 + layer, 8, 8, hair); // left side
-            fill!(24, 8 + layer, 8, 8, hair); // back
-            fill!(8, 0 + layer, 8, 8, hair); // top
         }
-        // Torso + both arms (shirt) + legs (pants/shoes).
-        fill!(20, 20, 8, 12, shirt); // torso front
-        fill!(16, 20, 4, 12, shirt);
-        fill!(28, 20, 4, 12, shirt);
-        fill!(32, 20, 8, 12, shirt); // torso back
+        // Torso, both arms (shirt sleeves + hands), both legs (pants + shoes).
+        fill_part!(16, 16, 8, 4, 12, shirt);
         for &(ox, oy) in &[(40u32, 16u32), (32, 48)] {
-            fill!(ox, oy + 4, 4, 8, shirt);
-            fill!(ox, oy + 12, 4, 4, skin_tone); // hands
-            let _ = oy;
+            fill_part!(ox, oy, 4, 4, 12, shirt);
+            fill!(ox, oy + 12, 16, 4, skin_tone); // hands across all faces
         }
         for &(ox, oy) in &[(4u32, 16u32), (16, 48)] {
-            fill!(ox, oy + 4, 4, 8, pants);
-            fill!(ox, oy + 12, 4, 4, shoes);
-            let _ = oy;
+            fill_part!(ox, oy, 4, 4, 12, pants);
+            fill!(ox, oy + 12, 16, 4, shoes); // shoes across all faces
         }
         Skin {
             width: w,

@@ -796,3 +796,43 @@ pub fn build_mob_mesh(
     }
     (verts, indices)
 }
+
+
+/// First-person arm (right or left) textured from a player skin,
+/// elongated along a down-forward axis that swings on attacks.
+pub fn build_arm_mesh(
+    skin: &Skin,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    swing: f32,
+    left: bool,
+) -> (Vec<Vertex>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let side = if left { -1.0 } else { 1.0 };
+    let centre = eye + right * (0.55 * side) + up * -0.48 + forward * 1.0;
+    let total = 0.35 + swing * 1.15;
+    let arm_dir = (forward * total.sin() - up * total.cos()).normalize_or_zero();
+    let ax = right * (0.11 * side);
+    let ay = arm_dir * 0.45;
+    let az = ax.cross(ay).normalize_or_zero() * 0.11;
+    let corner0 = centre - (ax + ay + az) * 0.5;
+    let part = if left { BodyPart::LeftArm } else { BodyPart::RightArm };
+    let (sw_w, sw_h) = (skin.width as f32, skin.height as f32);
+    let transform = move |p: [f32; 3]| -> [f32; 3] {
+        let wp = corner0 + ax * p[0] + ay * p[1] + az * p[2];
+        [wp.x, wp.y, wp.z]
+    };
+    push_box(&mut verts, &mut indices, &transform, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], |fi| {
+        let (x, y, w, h) = Skin::face_rect(part, FACES[fi].kind, skin.modern);
+        [
+            x as f32 / sw_w,
+            y as f32 / sw_h,
+            (x + w) as f32 / sw_w,
+            (y + h) as f32 / sw_h,
+        ]
+    });
+    (verts, indices)
+}
