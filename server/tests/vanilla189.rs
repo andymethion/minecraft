@@ -2,7 +2,8 @@
 //! Rust server: status/ping, offline login, Join Game, position,
 //! chunk data, movement, keepalive and chat — all as hand-built
 //! VarInt-framed packets, exactly like a real vanilla client.
-//! Also covers the 26.4 (protocol 778) login stub.
+//! Also checks the 26.4 (protocol 778) status flow; full 778
+//! login/play is covered by `vanilla264.rs`.
 
 use minecraft_common::player::GameMode;
 use minecraft_common::version::TargetVersion;
@@ -318,20 +319,20 @@ fn vanilla_189_status_login_chunks_movement_keepalive_chat() {
         c.send(0x00, &reply);
     }
 
-    // ---- 26.4 (protocol 778) login stub ----
+    // ---- 26.4 (protocol 778) status still answers on this server ----
+    // (Full 778 login/play is covered by tests/vanilla264.rs.)
     {
         let mut c = connect();
-        c.send(0x00, &handshake(778, 2));
-        let mut login = Vec::new();
-        write_string(&mut login, "FutureTester");
-        c.send(0x00, &login);
+        c.send(0x00, &handshake(778, 1));
+        c.send(0x00, &[]);
         let (id, payload) = c
             .read_until(Instant::now() + Duration::from_secs(10), |id, _| id == 0x00)
-            .expect("26.4 login disconnect");
+            .expect("778 status response");
         assert_eq!(id, 0x00);
         let mut r = P { b: &payload, p: 0 };
         let _ = r.varint();
-        let reason = r.string();
-        assert!(reason.contains("not yet available"), "reason: {reason}");
+        let json = r.string();
+        assert!(json.contains("\"protocol\":778"), "status json: {json}");
+        assert!(json.contains("26.4"), "status json: {json}");
     }
 }

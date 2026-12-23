@@ -3,8 +3,7 @@
 //! Pure packet encoding/decoding primitives (VarInt framing, chunk
 //! data re-encoding from the shared chunk format, spawn/teleport
 //! packets). Session state and translation live in `lib.rs`.
-//! The 26.4 build (protocol 778) is a stub for now: status works,
-//! login is refused with a disconnect packet.
+//! The modern 26.4 protocol (778) lives in `vanilla26.rs`.
 
 use minecraft_common::block;
 use minecraft_common::world::{Chunk, WORLD_HEIGHT};

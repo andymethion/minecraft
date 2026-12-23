@@ -26,13 +26,21 @@ differences that follow from them (modern attack cooldown, gated
 registries, legacy vs modern pack layouts, 26.4 ice-cave content)
 live in `common/src/version.rs`. Networking between our client and
 our server uses a custom binary protocol (`common/src/protocol.rs`).
-A vanilla wire-protocol adapter for **1.8.9** also lives in the
-server (`server/src/vanilla.rs`): offline login, status/ping,
-Join Game, chunk data, movement, digging/placement, chat and
-keepalive are translated to/from the shared authoritative
-simulation, so a stock 1.8.9 client can join. The 26.4 wire
-protocol currently answers status requests and refuses login
-with an explanatory disconnect.
+Vanilla wire-protocol adapters live in the server on the same
+listener (detected from the handshake packet, ahead of our custom
+framing): **1.8.9** (`server/src/vanilla.rs`) and **26.4**
+(`server/src/vanilla26.rs`). Offline login, status/ping, chunk
+data, movement, digging/placement, chat and keepalive are
+translated to/from the shared authoritative simulation, so stock
+1.8.9 and 26.4 clients can join. The 26.4 adapter speaks the
+modern state machine (Login -> Configuration with known-packs
+negotiation and synchronized registries -> Play), vanilla global
+block-state/item/entity palettes, paletted chunk sections with
+light data, container-content inventory sync, and
+Synchronize Player Position teleports. Known limits: the
+furnace GUI and container mouse clicks are not translated for
+vanilla clients yet, and oriented block states use the vanilla
+default-state palette entry.
 
 ## Layout
 
@@ -133,10 +141,9 @@ damage, health/hunger, LAN + internet multiplayer with UDP
 discovery, skin/resource-pack compatibility, and the vanilla
 menu/HUD flow.
 
-Planned next: full 26.4 wire protocol,
-mobs and AI, crafting/furnace, redstone, projectiles, full model
-JSON interpretation for packs, sounds, Nether/End, Microsoft
-account authentication for online mode, greedy meshing.
+Planned next: vanilla-client container/furnace GUIs, projectiles,
+full model JSON interpretation for packs, End dimension,
+Microsoft account authentication for online mode, greedy meshing.
 
 ## Tests
 
