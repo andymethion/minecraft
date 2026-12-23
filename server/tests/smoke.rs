@@ -40,6 +40,7 @@ fn server_handshake_and_chunks() {
     let mut saw_welcome = false;
     let mut my_id = 0u32;
     let mut my_pos = minecraft_common::Vec3::ZERO;
+    let mut spawn_saved = minecraft_common::Vec3::ZERO;
     let mut chunks = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline && (!saw_welcome || chunks < 3) {
@@ -48,6 +49,7 @@ fn server_handshake_and_chunks() {
             ServerMessage::Welcome { player_id, seed, gamemode, spawn, .. } => {
                 my_id = player_id;
                 my_pos = spawn;
+                spawn_saved = spawn;
                 assert_eq!(seed, 4242);
                 assert_eq!(gamemode, GameMode::Creative);
                 saw_welcome = true;
@@ -144,13 +146,153 @@ fn server_handshake_and_chunks() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !got_sticks && std::time::Instant::now() < deadline {
         let frame = read_frame(&mut stream).expect("frame").expect("server closed");
-        if let ServerMessage::InventorySync { inventory } = decode_server(&frame).unwrap() {
+        if let ServerMessage::InventorySync { inventory, .. } = decode_server(&frame).unwrap() {
             if inventory.count_of(minecraft_common::block::ITEM_STICK) > 0 {
                 got_sticks = true;
             }
         }
     }
     assert!(got_sticks, "crafting sticks did not reach the client inventory");
+
+    // Furnace: place one in creative, open it, load cobble + plank
+    // fuel via slot swaps, and wait for smelted stone in the output.
+    {
+        use minecraft_common::block as b;
+        use minecraft_common::world::BlockPos;
+        // Teleport back to spawn (Correction confirms arrival), then
+        // try candidate cells around the player until one converts.
+        let tp = encode_client(&ClientMessage::Chat {
+            text: format!(
+                "/tp {} {} {}",
+                spawn_saved.x,
+                spawn_saved.y + 1.0,
+                spawn_saved.z
+            ),
+        });
+        write_frame(&mut stream, &tp).unwrap();
+        stream.flush().unwrap();
+        let tp_target = minecraft_common::Vec3::new(spawn_saved.x, spawn_saved.y + 1.0, spawn_saved.z);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::Correction { pos, .. } = decode_server(&frame).unwrap() {
+                my_pos = pos;
+                if pos.distance(tp_target) < 0.01 {
+                    break;
+                }
+            }
+        }
+        // Park the server-side intent at idle so the player doesn't
+        // keep flying (and doesn't trip mismatch violations).
+        let idle = encode_client(&ClientMessage::MoveInput {
+            seq: 900,
+            forward: 0.0,
+            strafe: 0.0,
+            jump: false,
+            sneak: false,
+            sprint: false,
+            fly_up: false,
+            fly_down: false,
+            fly_toggle: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            client_pos: my_pos,
+        });
+        write_frame(&mut stream, &idle).unwrap();
+        stream.flush().unwrap();
+        let feet = BlockPos::new(
+            my_pos.x.floor() as i32,
+            my_pos.y.floor() as i32,
+            my_pos.z.floor() as i32,
+        );
+        stream.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+        let mut placed = false;
+        let mut fpos = BlockPos::new(feet.x + 2, feet.y, feet.z);
+        'outer: for (dx, dz) in [(2, 0), (-2, 0), (0, 2), (0, -2), (3, 0), (-3, 0), (0, 3), (0, -3), (2, 2), (-2, -2)] {
+            for dy in [0, -1, 1, -2, 2] {
+                fpos = BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                let place = encode_client(&ClientMessage::PlaceBlock {
+                    pos: fpos,
+                    face: 1,
+                    block_id: b::FURNACE,
+                });
+                let idle = encode_client(&ClientMessage::MoveInput {
+                    seq: 901,
+                    forward: 0.0,
+                    strafe: 0.0,
+                    jump: false,
+                    sneak: false,
+                    sprint: false,
+                    fly_up: false,
+                    fly_down: false,
+                    fly_toggle: false,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    client_pos: my_pos,
+                });
+                write_frame(&mut stream, &idle).unwrap();
+                write_frame(&mut stream, &place).unwrap();
+                stream.flush().unwrap();
+                let att_deadline = std::time::Instant::now() + Duration::from_millis(700);
+                while std::time::Instant::now() < att_deadline {
+                    match read_frame(&mut stream) {
+                        Ok(Some(frame)) => {
+                            match decode_server(&frame).unwrap() {
+                                ServerMessage::BlockUpdate { pos, block_id } if pos == fpos && block_id == b::FURNACE => {
+                                    placed = true;
+                                    break 'outer;
+                                }
+                                ServerMessage::Correction { pos, .. } => {
+                                    my_pos = pos;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(None) => panic!("server closed during furnace placement"),
+                        Err(_) => break, // read timeout: placement was rejected, try next cell
+                    }
+                }
+            }
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        assert!(placed, "furnace placement was rejected");
+
+        let open = encode_client(&ClientMessage::OpenFurnace { pos: fpos });
+        write_frame(&mut stream, &open).unwrap();
+        stream.flush().unwrap();
+        let mut opened = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !opened && std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::FurnaceState { pos, .. } = decode_server(&frame).unwrap() {
+                if pos == fpos {
+                    opened = true;
+                }
+            }
+        }
+        assert!(opened, "furnace did not open");
+
+        // Creative palette slots: 3 = cobblestone, 4 = oak planks.
+        for (from, to) in [(3u8, 40u8), (4u8, 41u8)] {
+            let swap = encode_client(&ClientMessage::SwapSlots { a: from, b: to });
+            write_frame(&mut stream, &swap).unwrap();
+            stream.flush().unwrap();
+        }
+        let mut smelted = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !smelted && std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::FurnaceState { output: Some(o), .. } = decode_server(&frame).unwrap() {
+                if o.block_id == b::STONE && o.count >= 1 {
+                    smelted = true;
+                }
+            }
+        }
+        assert!(smelted, "cobblestone never smelted into stone");
+        let close = encode_client(&ClientMessage::CloseFurnace);
+        write_frame(&mut stream, &close).unwrap();
+        stream.flush().unwrap();
+    }
 
     // A second player joins: the first must be told about them (and
     // about their skin placeholder), proving broadcast multiplayer.

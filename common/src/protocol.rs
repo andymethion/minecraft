@@ -80,6 +80,17 @@ pub enum ClientMessage {
     Craft {
         recipe_id: u16,
     },
+    OpenFurnace {
+        pos: BlockPos,
+    },
+    CloseFurnace,
+    /// Swap two GUI slots. Locations: 0-35 inventory, 40 furnace
+    /// input, 41 furnace fuel, 42 furnace output, 50 cursor stack,
+    /// 60-63 armor (helmet/chestplate/leggings/boots).
+    SwapSlots {
+        a: u8,
+        b: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,9 +160,11 @@ pub enum ServerMessage {
         hunger: u8,
         xp_level: u8,
         xp_progress: f32,
+        armor: u8,
     },
     InventorySync {
         inventory: Inventory,
+        armor: [Option<ItemStack>; 4],
     },
     TimeSync {
         /// 0..24000 ticks, 0 = dawn.
@@ -179,6 +192,17 @@ pub enum ServerMessage {
     },
     EntityDespawn {
         entity_id: u32,
+    },
+    FurnaceState {
+        pos: BlockPos,
+        input: Option<ItemStack>,
+        fuel: Option<ItemStack>,
+        output: Option<ItemStack>,
+        cook_progress: f32,
+        burn_progress: f32,
+    },
+    FurnaceClose {
+        pos: BlockPos,
     },
 }
 
@@ -413,6 +437,18 @@ pub fn encode_client(msg: &ClientMessage) -> Vec<u8> {
             w.u8(0x0C);
             w.u16(*recipe_id);
         }
+        ClientMessage::OpenFurnace { pos } => {
+            w.u8(0x0D);
+            w.blockpos(*pos);
+        }
+        ClientMessage::CloseFurnace => {
+            w.u8(0x0E);
+        }
+        ClientMessage::SwapSlots { a, b } => {
+            w.u8(0x0F);
+            w.u8(*a);
+            w.u8(*b);
+        }
     }
     w.buf
 }
@@ -471,6 +507,9 @@ pub fn decode_client(data: &[u8]) -> Result<ClientMessage, String> {
         0x0A => ClientMessage::Ping { seq: r.u64()? },
         0x0B => ClientMessage::AttackEntity { entity_id: r.u32()? },
         0x0C => ClientMessage::Craft { recipe_id: r.u16()? },
+        0x0D => ClientMessage::OpenFurnace { pos: r.blockpos()? },
+        0x0E => ClientMessage::CloseFurnace,
+        0x0F => ClientMessage::SwapSlots { a: r.u8()?, b: r.u8()? },
         other => return Err(format!("unknown client message id {other:#x}")),
     })
 }
@@ -576,16 +615,28 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             hunger,
             xp_level,
             xp_progress,
+            armor,
         } => {
             w.u8(0x8C);
             w.f32(*health);
             w.u8(*hunger);
             w.u8(*xp_level);
             w.f32(*xp_progress);
+            w.u8(*armor);
         }
-        ServerMessage::InventorySync { inventory } => {
+        ServerMessage::InventorySync { inventory, armor } => {
             w.u8(0x8D);
             w.inventory(inventory);
+            for slot in armor.iter() {
+                match slot {
+                    Some(s) => {
+                        w.bool_(true);
+                        w.u16(s.block_id);
+                        w.u8(s.count);
+                    }
+                    None => w.bool_(false),
+                }
+            }
         }
         ServerMessage::TimeSync { time } => {
             w.u8(0x8E);
@@ -630,6 +681,33 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
         ServerMessage::EntityDespawn { entity_id } => {
             w.u8(0x93);
             w.u32(*entity_id);
+        }
+        ServerMessage::FurnaceState {
+            pos,
+            input,
+            fuel,
+            output,
+            cook_progress,
+            burn_progress,
+        } => {
+            w.u8(0x94);
+            w.blockpos(*pos);
+            for slot in [input, fuel, output] {
+                match slot {
+                    Some(s) => {
+                        w.bool_(true);
+                        w.u16(s.block_id);
+                        w.u8(s.count);
+                    }
+                    None => w.bool_(false),
+                }
+            }
+            w.f32(*cook_progress);
+            w.f32(*burn_progress);
+        }
+        ServerMessage::FurnaceClose { pos } => {
+            w.u8(0x95);
+            w.blockpos(*pos);
         }
     }
     w.buf
@@ -695,8 +773,20 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             hunger: r.u8()?,
             xp_level: r.u8()?,
             xp_progress: r.f32()?,
+            armor: r.u8()?,
         },
-        0x8D => ServerMessage::InventorySync { inventory: r.inventory()? },
+        0x8D => {
+            let inventory = r.inventory()?;
+            let mut armor = [None; 4];
+            for slot in armor.iter_mut() {
+                if r.bool_()? {
+                    let block_id = r.u16()?;
+                    let count = r.u8()?;
+                    *slot = Some(ItemStack { block_id, count });
+                }
+            }
+            ServerMessage::InventorySync { inventory, armor }
+        }
         0x8E => ServerMessage::TimeSync { time: r.u32()? },
         0x8F => ServerMessage::Pong { seq: r.u64()? },
         0x90 => ServerMessage::Kick { reason: r.string()? },
@@ -715,6 +805,31 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             on_ground: r.bool_()?,
         },
         0x93 => ServerMessage::EntityDespawn { entity_id: r.u32()? },
+        0x94 => {
+            let pos = r.blockpos()?;
+            let mut read_slot = |r: &mut Reader| -> Result<Option<ItemStack>, String> {
+                Ok(if r.bool_()? {
+                    Some(ItemStack {
+                        block_id: r.u16()?,
+                        count: r.u8()?,
+                    })
+                } else {
+                    None
+                })
+            };
+            let input = read_slot(&mut r)?;
+            let fuel = read_slot(&mut r)?;
+            let output = read_slot(&mut r)?;
+            ServerMessage::FurnaceState {
+                pos,
+                input,
+                fuel,
+                output,
+                cook_progress: r.f32()?,
+                burn_progress: r.f32()?,
+            }
+        }
+        0x95 => ServerMessage::FurnaceClose { pos: r.blockpos()? },
         other => return Err(format!("unknown server message id {other:#x}")),
     })
 }
@@ -780,6 +895,9 @@ mod tests {
             ClientMessage::Ping { seq: 77 },
             ClientMessage::AttackEntity { entity_id: 10001 },
             ClientMessage::Craft { recipe_id: 4 },
+            ClientMessage::OpenFurnace { pos: BlockPos::new(1, 64, 2) },
+            ClientMessage::CloseFurnace,
+            ClientMessage::SwapSlots { a: 3, b: 40 },
         ];
         for m in msgs {
             let bytes = encode_client(&m);
@@ -831,14 +949,23 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.0,
             },
-            ServerMessage::PlayerVitals { health: 12.5, hunger: 17, xp_level: 3, xp_progress: 0.25 },
-            ServerMessage::InventorySync { inventory: inv },
+            ServerMessage::PlayerVitals { health: 12.5, hunger: 17, xp_level: 3, xp_progress: 0.25, armor: 7 },
+            ServerMessage::InventorySync { inventory: inv, armor: [None; 4] },
             ServerMessage::TimeSync { time: 1000 },
             ServerMessage::Pong { seq: 5 },
             ServerMessage::Kick { reason: "bye".into() },
             ServerMessage::EntitySpawn { entity_id: 10001, kind: 1, pos: Vec3::new(1.0, 2.0, 3.0), yaw: 0.5 },
             ServerMessage::EntityMove { entity_id: 10001, pos: Vec3::ONE, yaw: 0.0, pitch: 0.0, health: 7.0, on_ground: true },
             ServerMessage::EntityDespawn { entity_id: 10001 },
+            ServerMessage::FurnaceState {
+                pos: BlockPos::new(1, 64, 2),
+                input: Some(ItemStack { block_id: 1, count: 3 }),
+                fuel: None,
+                output: Some(ItemStack { block_id: 5, count: 1 }),
+                cook_progress: 0.4,
+                burn_progress: 0.9,
+            },
+            ServerMessage::FurnaceClose { pos: BlockPos::new(1, 64, 2) },
         ];
         for m in msgs {
             let bytes = encode_server(&m);

@@ -66,7 +66,120 @@ pub const RECIPES: &[Recipe] = &[
         pattern: &["PPP", "P P", "PPP"],
         symbols: &[('P', PLANKS)],
     },
+    Recipe {
+        id: 7,
+        output_id: ITEM_LEATHER_HELMET,
+        output_count: 1,
+        inputs: &[(ITEM_LEATHER, 5)],
+        pattern: &["LLL", "L L"],
+        symbols: &[('L', ITEM_LEATHER)],
+    },
+    Recipe {
+        id: 8,
+        output_id: ITEM_LEATHER_CHESTPLATE,
+        output_count: 1,
+        inputs: &[(ITEM_LEATHER, 8)],
+        pattern: &["L L", "LLL", "LLL"],
+        symbols: &[('L', ITEM_LEATHER)],
+    },
+    Recipe {
+        id: 9,
+        output_id: ITEM_LEATHER_LEGGINGS,
+        output_count: 1,
+        inputs: &[(ITEM_LEATHER, 7)],
+        pattern: &["LLL", "L L", "L L"],
+        symbols: &[('L', ITEM_LEATHER)],
+    },
+    Recipe {
+        id: 10,
+        output_id: ITEM_LEATHER_BOOTS,
+        output_count: 1,
+        inputs: &[(ITEM_LEATHER, 4)],
+        pattern: &["L L", "L L"],
+        symbols: &[('L', ITEM_LEATHER)],
+    },
+    Recipe {
+        id: 11,
+        output_id: ITEM_IRON_HELMET,
+        output_count: 1,
+        inputs: &[(ITEM_IRON_INGOT, 5)],
+        pattern: &["III", "I I"],
+        symbols: &[('I', ITEM_IRON_INGOT)],
+    },
+    Recipe {
+        id: 12,
+        output_id: ITEM_IRON_CHESTPLATE,
+        output_count: 1,
+        inputs: &[(ITEM_IRON_INGOT, 8)],
+        pattern: &["I I", "III", "III"],
+        symbols: &[('I', ITEM_IRON_INGOT)],
+    },
+    Recipe {
+        id: 13,
+        output_id: ITEM_IRON_LEGGINGS,
+        output_count: 1,
+        inputs: &[(ITEM_IRON_INGOT, 7)],
+        pattern: &["III", "I I", "I I"],
+        symbols: &[('I', ITEM_IRON_INGOT)],
+    },
+    Recipe {
+        id: 14,
+        output_id: ITEM_IRON_BOOTS,
+        output_count: 1,
+        inputs: &[(ITEM_IRON_INGOT, 4)],
+        pattern: &["I I", "I I"],
+        symbols: &[('I', ITEM_IRON_INGOT)],
+    },
 ];
+
+/// Armor piece -> (slot 0=helmet,1=chestplate,2=leggings,3=boots, armor points).
+pub fn armor_slot(item: u16) -> Option<(usize, u8)> {
+    Some(match item {
+        ITEM_LEATHER_HELMET => (0, 1),
+        ITEM_LEATHER_CHESTPLATE => (1, 3),
+        ITEM_LEATHER_LEGGINGS => (2, 2),
+        ITEM_LEATHER_BOOTS => (3, 1),
+        ITEM_IRON_HELMET => (0, 2),
+        ITEM_IRON_CHESTPLATE => (1, 6),
+        ITEM_IRON_LEGGINGS => (2, 5),
+        ITEM_IRON_BOOTS => (3, 2),
+        _ => return None,
+    })
+}
+
+pub fn armor_points_of(item: u16) -> u8 {
+    armor_slot(item).map(|(_, p)| p).unwrap_or(0)
+}
+
+/// Furnace smelting: input item -> output item.
+pub fn smelt_output(input: u16) -> Option<u16> {
+    Some(match input {
+        ITEM_RAW_PORKCHOP => ITEM_COOKED_PORKCHOP,
+        ITEM_RAW_BEEF => ITEM_COOKED_BEEF,
+        ITEM_RAW_CHICKEN => ITEM_COOKED_CHICKEN,
+        ITEM_RAW_MUTTON => ITEM_COOKED_MUTTON,
+        ITEM_RAW_IRON => ITEM_IRON_INGOT,
+        ITEM_RAW_GOLD => ITEM_GOLD_INGOT,
+        IRON_ORE => ITEM_IRON_INGOT,
+        GOLD_ORE => ITEM_RAW_GOLD,
+        COBBLESTONE => STONE,
+        SAND => GLASS,
+        _ => return None,
+    })
+}
+
+/// Furnace fuel burn time in ticks (demo-scaled: coal 100, wood 30, stick 10).
+pub fn fuel_ticks(item: u16) -> u32 {
+    match item {
+        ITEM_COAL | COAL_ORE => 100,
+        PLANKS | LOG => 30,
+        ITEM_STICK => 10,
+        _ => 0,
+    }
+}
+
+/// Ticks to smelt one item (vanilla is 200; demo uses 100).
+pub const SMELT_TICKS: u32 = 100;
 
 pub fn by_id(id: u16) -> Option<&'static Recipe> {
     RECIPES.iter().find(|r| r.id == id)

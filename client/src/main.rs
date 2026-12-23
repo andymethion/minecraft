@@ -278,6 +278,15 @@ struct RemotePlayer {
 }
 
 #[derive(Clone)]
+struct FurnaceGuiState {
+    pos: BlockPos,
+    input: Option<ItemStack>,
+    fuel: Option<ItemStack>,
+    output: Option<ItemStack>,
+    cook: f32,
+    burn: f32,
+}
+
 struct RemoteMob {
     kind: minecraft_common::entity::MobKind,
     skin: Skin,
@@ -316,6 +325,8 @@ enum UiScreen {
     Accessibility,
     Telemetry,
     Friends,
+    EditWorld,
+    ReCreateWorld,
     Game,
 }
 
@@ -434,6 +445,12 @@ struct Game {
     player_id: u32,
     remote: HashMap<u32, RemotePlayer>,
     remote_mobs: HashMap<u32, RemoteMob>,
+    armor: [Option<ItemStack>; 4],
+    armor_points: u8,
+    cursor_stack: Option<ItemStack>,
+    furnace_open: Option<FurnaceGuiState>,
+    edit_name: String,
+    edit_hardcore: bool,
     prev_mouse_left: bool,
     target_mob: Option<u32>,
     craft_selected: Option<u16>,
@@ -676,6 +693,12 @@ impl App {
             player_id: 0,
             remote: HashMap::new(),
             remote_mobs: HashMap::new(),
+            armor: [None; 4],
+            armor_points: 0,
+            cursor_stack: None,
+            furnace_open: None,
+            edit_name: String::new(),
+            edit_hardcore: false,
             prev_mouse_left: false,
             target_mob: None,
             craft_selected: Some(1),
@@ -736,6 +759,22 @@ impl App {
                 Ok("accessibility") => game.screen = UiScreen::Accessibility,
                 Ok("telemetry") => game.screen = UiScreen::Telemetry,
                 Ok("friends") => game.screen = UiScreen::Friends,
+                Ok("furnace") => game.shot_flags |= 8,
+                Ok("editworld") => {
+                    game.worlds = scan_worlds();
+                    game.selected_world = Some(0);
+                    if let Some(w) = game.worlds.first() {
+                        game.edit_name = w.name.clone();
+                        game.mode = w.gamemode;
+                        game.edit_hardcore = w.hardcore;
+                    }
+                    game.screen = UiScreen::EditWorld;
+                }
+                Ok("recreateworld") => {
+                    game.worlds = scan_worlds();
+                    game.selected_world = Some(0);
+                    game.screen = UiScreen::ReCreateWorld;
+                }
                 Ok("pause") => game.shot_flags |= 1,
                 Ok("inventory") => game.shot_flags |= 2,
                 Ok("death") => game.shot_flags |= 4,
@@ -1149,6 +1188,28 @@ impl App {
                     self.game.target_mob = None;
                 }
             }
+            ServerMessage::FurnaceState {
+                pos,
+                input,
+                fuel,
+                output,
+                cook_progress,
+                burn_progress,
+            } => {
+                self.game.furnace_open = Some(FurnaceGuiState {
+                    pos,
+                    input,
+                    fuel,
+                    output,
+                    cook: cook_progress,
+                    burn: burn_progress,
+                });
+            }
+            ServerMessage::FurnaceClose { pos } => {
+                if self.game.furnace_open.as_ref().map(|f| f.pos) == Some(pos) {
+                    self.game.furnace_open = None;
+                }
+            }
             ServerMessage::Chat { sender, text } => self.game.push_chat(&sender, &text),
             ServerMessage::System { text } => self.game.push_chat("Server", &text),
             ServerMessage::Correction { pos, vel, yaw, pitch } => {
@@ -1162,6 +1223,7 @@ impl App {
                 hunger,
                 xp_level,
                 xp_progress,
+                armor: armor_pts,
             } => {
                 if health <= 0.0 && self.game.health > 0.0 {
                     self.game.stat_deaths += 1;
@@ -1171,12 +1233,14 @@ impl App {
                 let prev_level = self.game.xp_level;
                 self.game.xp_level = xp_level;
                 self.game.xp_progress = xp_progress;
+                self.game.armor_points = armor_pts;
                 if xp_level > prev_level {
                     play_sound(&mut self.game, SoundKind::LevelUp, 1.0);
                 }
             }
-            ServerMessage::InventorySync { inventory } => {
+            ServerMessage::InventorySync { inventory, armor } => {
                 self.game.inventory = inventory;
+                self.game.armor = armor;
             }
             ServerMessage::TimeSync { time } => {
                 self.game.time_of_day = time;
@@ -1412,6 +1476,15 @@ impl App {
     fn try_place(&mut self) {
         let g = &mut self.game;
         let Some(hit) = g.target_hit else { return };
+        if g.world.as_ref().map(|w| w.get_block(hit.block)) == Some(block::FURNACE) {
+            if g.gamemode != GameMode::Spectator {
+                if let Some(net) = &g.net {
+                    net.send(&ClientMessage::OpenFurnace { pos: hit.block });
+                }
+                g.swing = 1.0;
+            }
+            return;
+        }
         if !g.gamemode.can_place() {
             return;
         }
@@ -1431,6 +1504,19 @@ impl App {
         g.stat_placed += 1;
         g.place_cooldown = 0.22;
         g.swing = 1.0;
+    }
+
+    fn close_furnace(&mut self) {
+        // Bank a carried stack back into the inventory (vanilla drops it).
+        if self.game.cursor_stack.is_some() {
+            if let Some(slot) = self.game.inventory.slots.iter().position(|s| s.is_none()) {
+                client_swap(&mut self.game, 50, slot as u8);
+            }
+        }
+        if let Some(net) = &self.game.net {
+            net.send(&ClientMessage::CloseFurnace);
+        }
+        self.game.furnace_open = None;
     }
 
     fn select_slot(&mut self, slot: usize) {
@@ -1545,6 +1631,12 @@ impl App {
                         }
                     }
                     self.game.capturing_key = None;
+                    return;
+                }
+                if self.game.furnace_open.is_some()
+                    && (code == KeyCode::Escape || code == self.game.key_inventory)
+                {
+                    self.close_furnace();
                     return;
                 }
                 // UI-level keys first.
@@ -2473,6 +2565,76 @@ const ICON_FRIENDS: &[&str] = &[".XX.XX.", "XXXXXXX", "XXXXXXX", ".XXXXX.", "XX.
 const ICON_GLOBE: &[&str] = &["..XXX..", ".X...X.", "X..X..X", "X.X.X.X", "X..X..X", ".X...X.", "..XXX.."];
 const ICON_ACCESS: &[&str] = &["...X...", "...X...", "..XXX..", ".XXXXX.", "...X...", "..X.X..", ".X...X."];
 
+fn loc_get(game: &Game, loc: u8) -> Option<ItemStack> {
+    match loc {
+        0..=35 => game.inventory.slots[loc as usize],
+        50 => game.cursor_stack,
+        60..=63 => game.armor[(loc - 60) as usize],
+        40..=42 => {
+            let f = game.furnace_open.as_ref()?;
+            match loc {
+                40 => f.input,
+                41 => f.fuel,
+                _ => f.output,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn loc_set(game: &mut Game, loc: u8, stack: Option<ItemStack>) {
+    match loc {
+        0..=35 => game.inventory.slots[loc as usize] = stack,
+        50 => game.cursor_stack = stack,
+        60..=63 => game.armor[(loc - 60) as usize] = stack,
+        40..=42 => {
+            if let Some(f) = &mut game.furnace_open {
+                match loc {
+                    40 => f.input = stack,
+                    41 => f.fuel = stack,
+                    _ => f.output = stack,
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Predict a slot swap locally (same rules as the server), then
+/// send it for authoritative validation. Locations match the
+/// protocol: 0-35 inventory, 40 input, 41 fuel, 42 output,
+/// 50 cursor, 60-63 armor.
+fn client_swap(game: &mut Game, a: u8, b: u8) {
+    if a == b {
+        return;
+    }
+    if a == 42 || b == 42 {
+        let incoming = if a == 42 { loc_get(game, b) } else { loc_get(game, a) };
+        if incoming.is_some() {
+            return;
+        }
+    }
+    for (loc, other) in [(a, b), (b, a)] {
+        if (60..=63).contains(&loc) {
+            if let Some(s) = loc_get(game, other) {
+                match minecraft_common::crafting::armor_slot(s.block_id) {
+                    Some((slot, _)) if slot == (loc - 60) as usize => {}
+                    _ => return,
+                }
+            }
+        }
+    }
+    let mut va = loc_get(game, a);
+    let mut vb = loc_get(game, b);
+    minecraft_common::player::swap_stacks(&mut va, &mut vb);
+    loc_set(game, a, va);
+    loc_set(game, b, vb);
+    if let Some(net) = &game.net {
+        net.send(&ClientMessage::SwapSlots { a, b });
+    }
+    play_sound(game, SoundKind::UiClick, 0.7);
+}
+
 /// Item/block icon: textured tile from the atlas when available,
 /// flat color fallback otherwise (items have no block texture).
 fn draw_item_icon(painter: &egui::Painter, rect: egui::Rect, game: &Game, id: u16) {
@@ -2953,6 +3115,8 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
     let mut create_clicked = false;
     let mut delete_clicked = false;
     let mut cancel_clicked = false;
+    let mut edit_clicked = false;
+    let mut recreate_clicked = false;
     let mut double_play: Option<PathBuf> = None;
 
     egui::Area::new(egui::Id::new("world_list"))
@@ -3105,12 +3269,12 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
                 }
             });
             ui.horizontal(|ui| {
-                vanilla_button_small(ui, game, 145.0, "Edit", false);
+                if vanilla_button_small(ui, game, 145.0, "Edit", game.selected_world.is_some()) { edit_clicked = true; }
                 let delete_label = if game.confirm_delete_world { "Confirm?" } else { "Delete" };
                 if vanilla_button_small(ui, game, 150.0, delete_label, game.selected_world.is_some()) {
                     delete_clicked = true;
                 }
-                vanilla_button_small(ui, game, 145.0, "Re-Create", false);
+                if vanilla_button_small(ui, game, 145.0, "Re-Create", game.selected_world.is_some()) { recreate_clicked = true; }
                 if vanilla_button_small(ui, game, 145.0, "Back", true) {
                     cancel_clicked = true;
                 }
@@ -3124,6 +3288,17 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
     }
     if cancel_clicked {
         game.screen = UiScreen::Title;
+    }
+    if edit_clicked {
+        if let Some(entry) = game.selected_world.and_then(|i| game.worlds.get(i).cloned()) {
+            game.edit_name = entry.name.clone();
+            game.mode = entry.gamemode;
+            game.edit_hardcore = entry.hardcore;
+            game.screen = UiScreen::EditWorld;
+        }
+    }
+    if recreate_clicked && game.selected_world.is_some() {
+        game.screen = UiScreen::ReCreateWorld;
     }
     if delete_clicked {
         if game.confirm_delete_world {
@@ -4223,6 +4398,156 @@ fn ui_friends(game: &mut Game, ctx: &egui::Context) {
     }
 }
 
+// ------------------------------------------------------------------ //
+// Edit World / Re-Create World (vanilla Select World sub-screens).
+
+fn ui_edit_world(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Edit World");
+    let mut done_clicked = false;
+    let mut cancel_clicked = false;
+    egui::Area::new(egui::Id::new("edit_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(540.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                field_label(ui, "World Name");
+                vanilla_field(ui, &mut game.edit_name, 500.0, "New World");
+                field_label(ui, "Game Mode");
+                ui.horizontal(|ui| {
+                    for m in GameMode::ALL {
+                        let label = match m {
+                            GameMode::Survival => "Survival",
+                            GameMode::Creative => "Creative",
+                            GameMode::Adventure => "Adventure",
+                            GameMode::Spectator => "Spectator",
+                        };
+                        let shown = if game.mode == m {
+                            format!("> {label}")
+                        } else {
+                            label.to_string()
+                        };
+                        if vanilla_button_small(ui, game, 126.0, &shown, true) {
+                            game.mode = m;
+                            if m != GameMode::Survival {
+                                game.edit_hardcore = false;
+                            }
+                        }
+                    }
+                });
+                let hc = if game.edit_hardcore { "Hardcore: ON" } else { "Hardcore: OFF" };
+                if vanilla_button_small(ui, game, 200.0, hc, game.mode == GameMode::Survival) {
+                    game.edit_hardcore = !game.edit_hardcore;
+                }
+            });
+        });
+    egui::Area::new(egui::Id::new("edit_buttons"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if vanilla_button(ui, game, 260.0, "Done", true) {
+                    done_clicked = true;
+                }
+                if vanilla_button(ui, game, 260.0, "Cancel", true) {
+                    cancel_clicked = true;
+                }
+            });
+        });
+    if cancel_clicked {
+        game.screen = UiScreen::Worlds;
+    }
+    if done_clicked {
+        if let Some(entry) = game.selected_world.and_then(|i| game.worlds.get(i).cloned()) {
+            let mut path = entry.path.clone();
+            // Persist gamemode/hardcore in the world file (v2 header).
+            if let Ok(Some(mut w)) = World::load(&path.join("world.dat")) {
+                w.gamemode = game.mode;
+                w.hardcore = game.edit_hardcore;
+                let _ = w.save(&path.join("world.dat"));
+            } else {
+                let mut w = World::new(entry.seed, entry.version);
+                w.gamemode = game.mode;
+                w.hardcore = game.edit_hardcore;
+                let _ = w.save(&path.join("world.dat"));
+            }
+            // Rename the folder when the name (slug) changed.
+            let slug = sanitize_world_name(&game.edit_name);
+            let current = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if slug != current {
+                let new_path = PathBuf::from("worlds").join(&slug);
+                if !new_path.exists() {
+                    let _ = std::fs::rename(&path, &new_path);
+                    path = new_path;
+                }
+            }
+            let _ = path;
+            game.refresh_worlds = true;
+            game.selected_world = None;
+        }
+        game.screen = UiScreen::Worlds;
+    }
+}
+
+fn ui_recreate_world(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Re-Create World");
+    let entry = game.selected_world.and_then(|i| game.worlds.get(i).cloned());
+    let mut delete_clicked = false;
+    let mut cancel_clicked = false;
+    egui::Area::new(egui::Id::new("recreate_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(540.0);
+                ui.vertical_centered(|ui| {
+                    if let Some(e) = &entry {
+                        ui.label(
+                            egui::RichText::new(format!("Do you want to delete and re-create '{}'?", e.name))
+                                .font(pixel_font(13.0))
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "The world will be regenerated from seed {}.\nAll builds in it will be lost.",
+                                e.seed
+                            ))
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::from_gray(180)),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("No world selected.").font(pixel_font(12.0)).color(egui::Color32::WHITE));
+                    }
+                });
+            });
+        });
+    egui::Area::new(egui::Id::new("recreate_buttons"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if vanilla_button(ui, game, 260.0, "Delete", entry.is_some()) {
+                    delete_clicked = true;
+                }
+                if vanilla_button(ui, game, 260.0, "Cancel", true) {
+                    cancel_clicked = true;
+                }
+            });
+        });
+    if cancel_clicked {
+        game.screen = UiScreen::Worlds;
+    }
+    if delete_clicked {
+        if let Some(e) = entry {
+            let mut w = World::new(e.seed, e.version);
+            w.gamemode = e.gamemode;
+            w.hardcore = e.hardcore;
+            let _ = w.save(&e.path.join("world.dat"));
+            let _ = std::fs::remove_file(e.path.join("furnaces.dat"));
+            game.refresh_worlds = true;
+            game.selected_world = None;
+        }
+        game.screen = UiScreen::Worlds;
+    }
+}
+
 fn ui(game: &mut Game, ctx: &egui::Context) {
     if !game.connected {
         if game.connecting {
@@ -4263,6 +4588,8 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             UiScreen::Accessibility => ui_accessibility(game, ctx),
             UiScreen::Telemetry => ui_telemetry(game, ctx),
             UiScreen::Friends => ui_friends(game, ctx),
+            UiScreen::EditWorld => ui_edit_world(game, ctx),
+            UiScreen::ReCreateWorld => ui_recreate_world(game, ctx),
             UiScreen::Game => {}
         }
         return;
@@ -4470,6 +4797,27 @@ ui.vertical_centered(|ui| {
                     let (vitals, _) = ui.allocate_exact_size(egui::vec2(448.0, 20.0), egui::Sense::hover());
                     let painter = ui.painter();
                     let px = 2.6f32;
+                    // Armor bar (above hearts when equipped).
+                    if game.armor_points > 0 {
+                        let armor_palette = [
+                            ('R', egui::Color32::from_rgb(198, 198, 198)),
+                            ('L', egui::Color32::from_rgb(236, 236, 236)),
+                            ('D', egui::Color32::from_rgb(111, 111, 111)),
+                            ('e', egui::Color32::from_rgb(58, 58, 58)),
+                        ];
+                        for i in 0..10 {
+                            let origin = vitals.left_top() + egui::vec2(i as f32 * 20.0, -15.0);
+                            draw_sprite(&painter, origin, px, HEART_EMPTY, &armor_palette);
+                            let level = game.armor_points as i32 - i as i32 * 2;
+                            if level >= 2 {
+                                draw_sprite(&painter, origin, px, HEART_FULL, &armor_palette);
+                            } else if level == 1 {
+                                let clip = egui::Rect::from_min_size(origin, egui::vec2(7.0 * px * 0.5, 6.0 * px));
+                                let clipped = painter.with_clip_rect(clip);
+                                draw_sprite(&clipped, origin, px, HEART_FULL, &armor_palette);
+                            }
+                        }
+                    }
                     // Hearts (left).
                     for i in 0..10 {
                         let origin = vitals.left_top() + egui::vec2(i as f32 * 20.0, 2.0);
@@ -4700,10 +5048,10 @@ ui.vertical_centered(|ui| {
                         // Armor column (cosmetic until armor items exist).
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                            for _ in 0..4 {
+                            for i in 0..4usize {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(36.0, 36.0),
-                                    egui::Sense::hover(),
+                                    egui::Sense::click(),
                                 );
                                 let painter = ui.painter();
                                 painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
@@ -4713,7 +5061,17 @@ ui.vertical_centered(|ui| {
                                     egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
                                     egui::StrokeKind::Inside,
                                 );
-                                resp.on_hover_text("Armor");
+                                if let Some(stack) = game.armor[i] {
+                                    draw_item_icon(&painter, rect.shrink(5.0), game, stack.block_id);
+                                    if let Some(def) = block::def(stack.block_id) {
+                                        resp.clone().on_hover_text(def.display);
+                                    }
+                                } else {
+                                    resp.clone().on_hover_text("Armor");
+                                }
+                                if resp.clicked() {
+                                    client_swap(game, 60 + i as u8, 50);
+                                }
                             }
                         });
                         // Player preview from the real skin.
@@ -4811,7 +5169,7 @@ ui.vertical_centered(|ui| {
                                 let idx = 9 + row * 9 + col;
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(40.0, 40.0),
-                                    egui::Sense::hover(),
+                                    egui::Sense::click(),
                                 );
                                 let painter = ui.painter();
                                 painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
@@ -4828,6 +5186,9 @@ ui.vertical_centered(|ui| {
                                         let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
                                         painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
                                         painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                                    }
+                                    if resp.clicked() {
+                                        client_swap(game, idx as u8, 50);
                                     }
                                     if let Some(def) = block::def(stack.block_id) {
                                         resp.on_hover_text(format!("{} x{}", def.display, stack.count));
@@ -4874,11 +5235,7 @@ ui.vertical_centered(|ui| {
                                 }
                             }
                             if resp.clicked() {
-                                game.inventory.selected = idx;
-                                game.last_slot_change = Some(Instant::now());
-                                if let Some(net) = &game.net {
-                                    net.send(&ClientMessage::SelectSlot { slot: idx as u8 });
-                                }
+                                client_swap(game, idx as u8, 50);
                             }
                         }
                     });
@@ -4934,6 +5291,226 @@ ui.vertical_centered(|ui| {
 
                 }
             });
+    }
+
+    // Furnace GUI (vanilla layout: input top-left, fuel below,
+    // arrow/output right, player inventory underneath).
+    if let Some(fstate) = game.furnace_open.clone() {
+        egui::Window::new("")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(egui::Frame::window(&ctx.style()).fill(egui::Color32::from_gray(198)))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Furnace")
+                        .font(pixel_font(13.0))
+                        .color(egui::Color32::BLACK),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.vertical(|ui| {
+                        // Input slot.
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                        painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                        if let Some(stack) = fstate.input {
+                            draw_item_icon(&painter, rect.shrink(7.0), game, stack.block_id);
+                            if stack.count > 1 {
+                                let font = pixel_font(11.0);
+                                let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                                painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                                painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                            }
+                            if let Some(def) = block::def(stack.block_id) {
+                                resp.clone().on_hover_text(def.display);
+                            }
+                        }
+                        if resp.clicked() {
+                            client_swap(game, 40, 50);
+                        }
+                        // Fuel slot (flame icon when empty).
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                        painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                        if let Some(stack) = fstate.fuel {
+                            draw_item_icon(&painter, rect.shrink(7.0), game, stack.block_id);
+                            if stack.count > 1 {
+                                let font = pixel_font(11.0);
+                                let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                                painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                                painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                            }
+                            if let Some(def) = block::def(stack.block_id) {
+                                resp.clone().on_hover_text(def.display);
+                            }
+                        } else {
+                            draw_sprite(
+                                &painter,
+                                rect.center() - egui::vec2(10.0, 13.0),
+                                4.0,
+                                &["..Y..", ".YOY.", "YYOOY", "YOOOO", ".OOO.", "..O.."],
+                                &[
+                                    ('Y', egui::Color32::from_rgb(255, 210, 62)),
+                                    ('O', egui::Color32::from_rgb(240, 125, 26)),
+                                ],
+                            );
+                        }
+                        if resp.clicked() {
+                            client_swap(game, 41, 50);
+                        }
+                    });
+                    // Arrow + flame progress + cook bar.
+                    let (mid_rect, _) = ui.allocate_exact_size(egui::vec2(70.0, 100.0), egui::Sense::hover());
+                    {
+                        let painter = ui.painter();
+                        let gray = egui::Color32::from_rgb(139, 139, 139);
+                        let dark = egui::Color32::from_gray(90);
+                        // Arrow shaft + head (stepped rects).
+                        let ay = mid_rect.top() + 34.0;
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(mid_rect.left() + 6.0, ay), egui::vec2(34.0, 8.0)),
+                            egui::CornerRadius::ZERO,
+                            gray,
+                        );
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(mid_rect.left() + 40.0, ay - 6.0),
+                                egui::pos2(mid_rect.left() + 58.0, ay + 4.0),
+                                egui::pos2(mid_rect.left() + 40.0, ay + 14.0),
+                            ],
+                            gray,
+                            egui::Stroke::new(1.0, dark),
+                        ));
+                        // Flame shows the remaining burn fraction.
+                        let flame_rows: [&str; 6] = ["..Y..", ".YOY.", "YYOOY", "YOOOO", ".OOO.", "..O.."];
+                        let visible_rows = ((6.0 * fstate.burn.clamp(0.0, 1.0)).ceil() as usize).clamp(1, 6);
+                        if fstate.burn > 0.01 {
+                            let base = egui::pos2(mid_rect.left() + 22.0, mid_rect.top() + 86.0);
+                            draw_sprite(
+                                &painter,
+                                base - egui::vec2(14.0, visible_rows as f32 * 4.6),
+                                4.6,
+                                &flame_rows[6 - visible_rows..],
+                                &[
+                                    ('Y', egui::Color32::from_rgb(255, 210, 62)),
+                                    ('O', egui::Color32::from_rgb(240, 125, 26)),
+                                ],
+                            );
+                        }
+                        // Cook progress bar under the arrow.
+                        let bar = egui::Rect::from_min_size(
+                            egui::pos2(mid_rect.left() + 4.0, mid_rect.top() + 58.0),
+                            egui::vec2(62.0, 6.0),
+                        );
+                        painter.rect_filled(bar, egui::CornerRadius::ZERO, dark);
+                        let filled = egui::Rect::from_min_size(
+                            bar.min,
+                            egui::vec2(62.0 * fstate.cook.clamp(0.0, 1.0), 6.0),
+                        );
+                        painter.rect_filled(filled, egui::CornerRadius::ZERO, egui::Color32::from_rgb(240, 170, 60));
+                    }
+                    // Output slot.
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                    painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                    if let Some(stack) = fstate.output {
+                        draw_item_icon(&painter, rect.shrink(7.0), game, stack.block_id);
+                        if stack.count > 1 {
+                            let font = pixel_font(11.0);
+                            let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                            painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                            painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                        }
+                        if let Some(def) = block::def(stack.block_id) {
+                            resp.clone().on_hover_text(def.display);
+                        }
+                    }
+                    if resp.clicked() {
+                        client_swap(game, 42, 50);
+                    }
+                });
+                // Player inventory (main rows + hotbar) with cursor swaps.
+                for row in 0..3 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                        for col in 0..9 {
+                            let idx = 9 + row * 9 + col;
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                            painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                            if let Some(stack) = game.inventory.slots[idx] {
+                                draw_item_icon(&painter, rect.shrink(6.0), game, stack.block_id);
+                                if stack.count > 1 {
+                                    let font = pixel_font(11.0);
+                                    let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                                    painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                                    painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                                }
+                                if let Some(def) = block::def(stack.block_id) {
+                                    resp.clone().on_hover_text(format!("{} x{}", def.display, stack.count));
+                                }
+                            }
+                            if resp.clicked() {
+                                client_swap(game, idx as u8, 50);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                    for idx in 0..9 {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                        painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                        if let Some(stack) = game.inventory.slots[idx] {
+                            draw_item_icon(&painter, rect.shrink(6.0), game, stack.block_id);
+                            if stack.count > 1 {
+                                let font = pixel_font(11.0);
+                                let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                                painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                                painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+                            }
+                            if let Some(def) = block::def(stack.block_id) {
+                                resp.clone().on_hover_text(format!("{} x{}", def.display, stack.count));
+                            }
+                        }
+                        if resp.clicked() {
+                            client_swap(game, idx as u8, 50);
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("E or Esc to close")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(70)),
+                );
+            });
+    }
+
+    // Carried stack follows the mouse (vanilla cursor item).
+    if let Some(stack) = game.cursor_stack {
+        if let Some(mp) = ctx.pointer_latest_pos() {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("cursor_stack"),
+            ));
+            let rect = egui::Rect::from_center_size(mp, egui::vec2(36.0, 36.0));
+            draw_item_icon(&painter, rect, game, stack.block_id);
+            if stack.count > 1 {
+                let font = pixel_font(11.0);
+                let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font.clone(), egui::Color32::BLACK);
+                painter.text(pos, egui::Align2::RIGHT_BOTTOM, stack.count.to_string(), font, egui::Color32::WHITE);
+            }
+        }
     }
 
     // Pause menu (vanilla dark overlay + centered stone buttons).
@@ -5304,6 +5881,16 @@ impl App {
         }
         if self.game.shot_flags & 4 != 0 && self.game.connected {
             self.game.health = 0.0;
+        }
+        if self.game.shot_flags & 8 != 0 && self.game.connected && self.game.furnace_open.is_none() {
+            self.game.furnace_open = Some(FurnaceGuiState {
+                pos: BlockPos::new(0, 0, 0),
+                input: Some(ItemStack { block_id: block::ITEM_RAW_IRON, count: 3 }),
+                fuel: Some(ItemStack { block_id: block::ITEM_COAL, count: 2 }),
+                output: Some(ItemStack { block_id: block::ITEM_IRON_INGOT, count: 1 }),
+                cook: 0.6,
+                burn: 0.4,
+            });
         }
         self.rebuild_some_chunk_meshes();
         self.sync_cursor(&window);

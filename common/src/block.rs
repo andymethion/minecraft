@@ -61,6 +61,20 @@ pub const ITEM_COOKED_CHICKEN: u16 = 1009;
 pub const ITEM_RAW_MUTTON: u16 = 1010;
 pub const ITEM_COOKED_MUTTON: u16 = 1011;
 pub const ITEM_ROTTEN_FLESH: u16 = 1012;
+pub const ITEM_LEATHER_HELMET: u16 = 1013;
+pub const ITEM_LEATHER_CHESTPLATE: u16 = 1014;
+pub const ITEM_LEATHER_LEGGINGS: u16 = 1015;
+pub const ITEM_LEATHER_BOOTS: u16 = 1016;
+pub const ITEM_IRON_HELMET: u16 = 1017;
+pub const ITEM_IRON_CHESTPLATE: u16 = 1018;
+pub const ITEM_IRON_LEGGINGS: u16 = 1019;
+pub const ITEM_IRON_BOOTS: u16 = 1020;
+pub const ITEM_IRON_INGOT: u16 = 1021;
+pub const ITEM_COAL: u16 = 1022;
+pub const ITEM_RAW_IRON: u16 = 1023;
+pub const ITEM_RAW_GOLD: u16 = 1024;
+pub const ITEM_DIAMOND: u16 = 1025;
+pub const ITEM_GOLD_INGOT: u16 = 1026;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDef {
@@ -169,6 +183,20 @@ pub const DEFS: &[BlockDef] = &[
     d(ITEM_RAW_MUTTON, "minecraft:mutton", "Raw Mutton", false, false, false, 0.0, Some(424), false, "missing", "missing", "missing"),
     d(ITEM_COOKED_MUTTON, "minecraft:cooked_mutton", "Cooked Mutton", false, false, false, 0.0, Some(425), false, "missing", "missing", "missing"),
     d(ITEM_ROTTEN_FLESH, "minecraft:rotten_flesh", "Rotten Flesh", false, false, false, 0.0, Some(367), false, "missing", "missing", "missing"),
+    d(ITEM_LEATHER_HELMET, "minecraft:leather_helmet", "Leather Cap", false, false, false, 0.0, Some(298), false, "missing", "missing", "missing"),
+    d(ITEM_LEATHER_CHESTPLATE, "minecraft:leather_chestplate", "Leather Tunic", false, false, false, 0.0, Some(299), false, "missing", "missing", "missing"),
+    d(ITEM_LEATHER_LEGGINGS, "minecraft:leather_leggings", "Leather Pants", false, false, false, 0.0, Some(300), false, "missing", "missing", "missing"),
+    d(ITEM_LEATHER_BOOTS, "minecraft:leather_boots", "Leather Boots", false, false, false, 0.0, Some(301), false, "missing", "missing", "missing"),
+    d(ITEM_IRON_HELMET, "minecraft:iron_helmet", "Iron Helmet", false, false, false, 0.0, Some(306), false, "missing", "missing", "missing"),
+    d(ITEM_IRON_CHESTPLATE, "minecraft:iron_chestplate", "Iron Chestplate", false, false, false, 0.0, Some(307), false, "missing", "missing", "missing"),
+    d(ITEM_IRON_LEGGINGS, "minecraft:iron_leggings", "Iron Leggings", false, false, false, 0.0, Some(308), false, "missing", "missing", "missing"),
+    d(ITEM_IRON_BOOTS, "minecraft:iron_boots", "Iron Boots", false, false, false, 0.0, Some(309), false, "missing", "missing", "missing"),
+    d(ITEM_IRON_INGOT, "minecraft:iron_ingot", "Iron Ingot", false, false, false, 0.0, Some(265), false, "missing", "missing", "missing"),
+    d(ITEM_COAL, "minecraft:coal", "Coal", false, false, false, 0.0, Some(263), false, "missing", "missing", "missing"),
+    d(ITEM_RAW_IRON, "minecraft:raw_iron", "Raw Iron", false, false, false, 0.0, None, true, "missing", "missing", "missing"),
+    d(ITEM_RAW_GOLD, "minecraft:raw_gold", "Raw Gold", false, false, false, 0.0, None, true, "missing", "missing", "missing"),
+    d(ITEM_DIAMOND, "minecraft:diamond", "Diamond", false, false, false, 0.0, Some(264), false, "missing", "missing", "missing"),
+    d(ITEM_GOLD_INGOT, "minecraft:gold_ingot", "Gold Ingot", false, false, false, 0.0, Some(266), false, "missing", "missing", "missing"),
 ];
 
 pub fn def(id: u16) -> Option<&'static BlockDef> {

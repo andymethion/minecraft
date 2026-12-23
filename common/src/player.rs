@@ -207,6 +207,30 @@ impl Inventory {
     }
 }
 
+/// Swap two stack slots, merging same-item stacks up to 64
+/// (the vanilla GUI click behaviour). Shared by client prediction
+/// and server validation so both agree on the outcome.
+pub fn swap_stacks(a: &mut Option<ItemStack>, b: &mut Option<ItemStack>) {
+    let (a_id, a_n) = a.map(|s| (s.block_id, s.count)).unwrap_or((0, 0));
+    let (b_id, b_n) = b.map(|s| (s.block_id, s.count)).unwrap_or((1, 0));
+    if a.is_some() && b.is_some() && a_id == b_id {
+        let mv = a_n.min(64 - b_n);
+        if mv > 0 {
+            if let Some(x) = a {
+                x.count -= mv;
+                if x.count == 0 {
+                    *a = None;
+                }
+            }
+            if let Some(y) = b {
+                y.count += mv;
+            }
+        }
+        return;
+    }
+    std::mem::swap(a, b);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

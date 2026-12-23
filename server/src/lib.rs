@@ -16,7 +16,7 @@ use minecraft_common::crafting;
 use minecraft_common::entity::MobKind;
 use minecraft_common::block;
 use minecraft_common::physics::{self, Body, MoveIntent};
-use minecraft_common::player::{death_outcome, GameMode, Inventory};
+use minecraft_common::player::{death_outcome, GameMode, Inventory, ItemStack};
 use minecraft_common::protocol::{self, ClientMessage, ServerMessage};
 use minecraft_common::version::TargetVersion;
 use minecraft_common::world::{BlockPos, World};
@@ -87,6 +87,20 @@ struct Player {
     xp_level: u32,
     xp_progress: f32,
     last_attack_tick: u64,
+    armor: [Option<ItemStack>; 4],
+    cursor: Option<ItemStack>,
+    open_furnace: Option<BlockPos>,
+}
+
+#[derive(Default)]
+struct FurnaceUnit {
+    input: Option<ItemStack>,
+    fuel: Option<ItemStack>,
+    output: Option<ItemStack>,
+    cook: f32,
+    burn: f32,
+    burn_max: f32,
+    last_player: u32,
 }
 
 struct MobUnit {
@@ -118,6 +132,7 @@ pub struct Engine {
     conns: Vec<Conn>,
     next_id: u32,
     entities: std::collections::HashMap<u32, MobUnit>,
+    furnaces: std::collections::HashMap<BlockPos, FurnaceUnit>,
     next_entity_id: u32,
     tick: u64,
     time_of_day: u32,
@@ -202,12 +217,14 @@ pub fn serve_with_ready(
         conns: Vec::new(),
         next_id: 1,
         entities: std::collections::HashMap::new(),
+        furnaces: std::collections::HashMap::new(),
         next_entity_id: 10_000,
         tick: 0,
         time_of_day: 1000,
         ops,
         started: Instant::now(),
     };
+    engine.load_furnaces();
     println!("[server] listening on {addr} (version {}, mode {})", engine.config.version.display(), engine.config.gamemode.label());
     println!("[server] type 'stop', 'save', 'list', 'seed', 'say <msg>'");
 
@@ -286,6 +303,14 @@ pub fn serve_with_ready(
     Ok(())
 }
 
+fn armor_points(p: &Player) -> u8 {
+    p.armor
+        .iter()
+        .filter_map(|s| *s)
+        .map(|s| crafting::armor_points_of(s.block_id))
+        .sum()
+}
+
 fn add_xp(p: &mut Player, points: f32) {
     if points <= 0.0 {
         return;
@@ -321,6 +346,7 @@ impl Engine {
     }
 
     fn save_world(&mut self) {
+        self.save_furnaces();
         match self.world.save(&self.save_path()) {
             Ok(()) => println!("[server] world saved ({} edits)", self.world.diffs.len()),
             Err(e) => eprintln!("[server] save failed: {e}"),
@@ -328,12 +354,14 @@ impl Engine {
     }
 
     fn sync_vitals(&mut self, pid: u32) {
+        // (armor points computed below in the message)
         if let Some(p) = self.players.get(&pid) {
             let msg = ServerMessage::PlayerVitals {
                 health: p.health,
                 hunger: p.hunger,
                 xp_level: p.xp_level.min(255) as u8,
                 xp_progress: p.xp_progress.clamp(0.0, 1.0),
+                armor: armor_points(p),
             };
             self.send_to_player(pid, msg);
         }
@@ -662,6 +690,23 @@ impl Engine {
                     self.handle_craft(pid, recipe_id);
                 }
             }
+            ClientMessage::OpenFurnace { pos } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_open_furnace(pid, pos);
+                }
+            }
+            ClientMessage::CloseFurnace => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.open_furnace = None;
+                    }
+                }
+            }
+            ClientMessage::SwapSlots { a, b } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_swap_slots(pid, a, b);
+                }
+            }
             ClientMessage::Ping { seq } => {
                 if let Some(pid) = self.conns[idx].player_id {
                     self.send_to_player(pid, ServerMessage::Pong { seq });
@@ -736,6 +781,9 @@ impl Engine {
             xp_level: 0,
             xp_progress: 0.0,
             last_attack_tick: 0,
+            armor: [None; 4],
+            cursor: None,
+            open_furnace: None,
         };
         self.players.insert(player_id, player);
         self.conns[idx].player_id = Some(player_id);
@@ -910,6 +958,7 @@ impl Engine {
             p.xp_level = 0;
             p.xp_progress = 0.0;
             p.dead = false;
+            p.open_furnace = None;
             p.mining = None;
             p.last_client_pos = spawn;
             p.sent_chunks.clear();
@@ -997,14 +1046,37 @@ impl Engine {
                 return; // too fast: reject silently (instabreak cheat)
             }
         }
+        let drop_id = match (self.world.version, id) {
+            (_, when) if when == block::BEDROCK => id,
+            (TargetVersion::Modern264, block::COAL_ORE) => block::ITEM_COAL,
+            (TargetVersion::Modern264, block::IRON_ORE) => block::ITEM_RAW_IRON,
+            (TargetVersion::Modern264, block::GOLD_ORE) => block::ITEM_RAW_GOLD,
+            (TargetVersion::Modern264, block::DIAMOND_ORE) => block::ITEM_DIAMOND,
+            _ => id,
+        };
         if let Some(p) = self.players.get_mut(&pid) {
             p.mining = None;
             if mode == GameMode::Survival && id != block::BEDROCK {
-                p.inventory.give(id, 1);
+                p.inventory.give(drop_id, 1);
             }
         }
         self.world.set_block(pos, block::AIR);
         self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
+        if id == block::FURNACE {
+            self.furnaces.remove(&pos);
+            let affected: Vec<u32> = self
+                .players
+                .iter()
+                .filter(|(_, p)| p.open_furnace == Some(pos))
+                .map(|(pid, _)| *pid)
+                .collect();
+            for pid in affected {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.open_furnace = None;
+                }
+                self.send_to_player(pid, ServerMessage::FurnaceClose { pos });
+            }
+        }
         if mode == GameMode::Survival {
             let xp = match id {
                 block::COAL_ORE => 3.0,
@@ -1020,7 +1092,7 @@ impl Engine {
             }
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
-                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
             }
             self.sync_vitals(pid);
         }
@@ -1089,7 +1161,7 @@ impl Engine {
                 // Creative-style placement without the item: reject.
                 let inv = self.players.get(&pid).map(|p| p.inventory.clone());
                 if let Some(inv) = inv {
-                    self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+                    self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
                 }
                 return;
             }
@@ -1102,7 +1174,7 @@ impl Engine {
         if mode == GameMode::Survival {
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
-                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
             }
         }
     }
@@ -1178,7 +1250,7 @@ impl Engine {
             self.broadcast(ServerMessage::EntityDespawn { entity_id });
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
-                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
             }
             self.sync_vitals(pid);
         } else {
@@ -1235,7 +1307,7 @@ impl Engine {
         }
         let inv = self.players.get(&pid).map(|p| p.inventory.clone());
         if let Some(inv) = inv {
-            self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+            self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
         }
     }
 
@@ -1428,7 +1500,8 @@ impl Engine {
         for (pid, from, dir) in damage_events {
             if let Some(p) = self.players.get_mut(&pid) {
                 if p.gamemode.takes_damage() && !p.dead {
-                    p.health -= 2.0;
+                    let ap = armor_points(p) as f32;
+                    p.health -= 2.0 * (1.0 - ap.min(20.0) * 0.04);
                     p.body.vel += dir * 7.0 + Vec3::new(0.0, 4.0, 0.0);
                 }
             }
@@ -1437,6 +1510,363 @@ impl Engine {
         for m in move_msgs {
             self.broadcast(m);
         }
+    }
+
+
+    fn handle_open_furnace(&mut self, pid: u32, pos: BlockPos) {
+        let (eye, mode) = match self.player_eye_and_mode(pid) {
+            Some(v) => v,
+            None => return,
+        };
+        if mode == GameMode::Spectator {
+            return;
+        }
+        if self.world.get_block(pos) != block::FURNACE {
+            return;
+        }
+        let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+        if eye.distance(centre) > 6.5 {
+            return;
+        }
+        self.furnaces.entry(pos).or_default();
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.open_furnace = Some(pos);
+        }
+        self.send_furnace_state(pid, pos);
+    }
+
+    fn send_furnace_state(&mut self, pid: u32, pos: BlockPos) {
+        let Some(f) = self.furnaces.get(&pos) else { return };
+        let msg = ServerMessage::FurnaceState {
+            pos,
+            input: f.input,
+            fuel: f.fuel,
+            output: f.output,
+            cook_progress: f.cook,
+            burn_progress: if f.burn_max > 0.0 { (f.burn / f.burn_max).clamp(0.0, 1.0) } else { 0.0 },
+        };
+        self.send_to_player(pid, msg);
+    }
+
+    fn furnace_loc_stack(&self, pos: BlockPos, loc: u8) -> Option<Option<ItemStack>> {
+        let f = self.furnaces.get(&pos)?;
+        Some(match loc {
+            40 => f.input,
+            41 => f.fuel,
+            42 => f.output,
+            _ => None,
+        })
+    }
+
+    fn get_stack(&self, pid: u32, loc: u8) -> Option<ItemStack> {
+        let p = self.players.get(&pid)?;
+        match loc {
+            0..=35 => p.inventory.slots[loc as usize],
+            50 => p.cursor,
+            60..=63 => p.armor[(loc - 60) as usize],
+            40..=42 => {
+                let pos = p.open_furnace?;
+                self.furnace_loc_stack(pos, loc)?
+            }
+            _ => None,
+        }
+    }
+
+    fn set_stack(&mut self, pid: u32, loc: u8, stack: Option<ItemStack>) -> bool {
+        let open_pos = self.players.get(&pid).and_then(|p| p.open_furnace);
+        match loc {
+            0..=35 => {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.inventory.slots[loc as usize] = stack;
+                    true
+                } else {
+                    false
+                }
+            }
+            50 => {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.cursor = stack;
+                    true
+                } else {
+                    false
+                }
+            }
+            60..=63 => {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.armor[(loc - 60) as usize] = stack;
+                    true
+                } else {
+                    false
+                }
+            }
+            40..=42 => {
+                let Some(pos) = open_pos else { return false };
+                match self.furnaces.get_mut(&pos) {
+                    Some(f) => {
+                        match loc {
+                            40 => f.input = stack,
+                            41 => f.fuel = stack,
+                            _ => f.output = stack,
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_swap_slots(&mut self, pid: u32, a: u8, b: u8) {
+        let valid = |loc: u8| (loc <= 35) || (40..=42).contains(&loc) || loc == 50 || (60..=63).contains(&loc);
+        if !valid(a) || !valid(b) || a == b {
+            return;
+        }
+        let (mode, open_pos, cursor_stack) = match self.players.get(&pid) {
+            Some(p) => (p.gamemode, p.open_furnace, p.cursor),
+            None => return,
+        };
+        if mode == GameMode::Spectator {
+            return;
+        }
+        // Furnace slots require an open, still-present, nearby furnace.
+        let furnace_locs = [a, b].iter().any(|l| (40..=42).contains(l));
+        if furnace_locs {
+            let Some(pos) = open_pos else { return };
+            if self.world.get_block(pos) != block::FURNACE {
+                return;
+            }
+            let ppos = self.players[&pid].body.pos;
+            let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+            if ppos.distance(centre) > 8.0 {
+                return;
+            }
+        }
+        let _ = cursor_stack;
+        let mut stack_a = self.get_stack(pid, a);
+        let mut stack_b = self.get_stack(pid, b);
+        // Items may never be placed INTO the furnace output slot.
+        if a == 42 || b == 42 {
+            let incoming = if a == 42 { stack_b } else { stack_a };
+            if incoming.is_some() {
+                return;
+            }
+        }
+        // Armor slots only accept their matching piece (or empty).
+        for (loc, incoming) in [(a, stack_b), (b, stack_a)] {
+            if (60..=63).contains(&loc) {
+                if let Some(s) = incoming {
+                    let expect = (loc - 60) as usize;
+                    match crafting::armor_slot(s.block_id) {
+                        Some((slot, _)) if slot == expect => {}
+                        _ => return,
+                    }
+                }
+            }
+        }
+        minecraft_common::player::swap_stacks(&mut stack_a, &mut stack_b);
+        if !self.set_stack(pid, a, stack_a) || !self.set_stack(pid, b, stack_b) {
+            return;
+        }
+        // Track who last used the furnace for smelting XP.
+        if furnace_locs {
+            if let Some(pos) = open_pos {
+                if let Some(f) = self.furnaces.get_mut(&pos) {
+                    f.last_player = pid;
+                }
+            }
+            self.send_furnace_state(pid, open_pos.unwrap());
+        }
+        self.send_inventory_sync(pid);
+    }
+
+    fn send_inventory_sync(&mut self, pid: u32) {
+        if let Some(p) = self.players.get(&pid) {
+            let msg = ServerMessage::InventorySync {
+                inventory: p.inventory.clone(),
+                armor: p.armor,
+            };
+            self.send_to_player(pid, msg);
+        }
+    }
+
+    fn tick_furnaces(&mut self) {
+        let mut xp_grants: Vec<(u32, f32)> = Vec::new();
+        let mut open_updates: Vec<(u32, BlockPos)> = Vec::new();
+        for (pos, f) in self.furnaces.iter_mut() {
+            let can_smelt = match (f.input, f.output) {
+                (Some(inp), out) => {
+                    crafting::smelt_output(inp.block_id).map(|o| match out {
+                        None => true,
+                        Some(o2) => o2.block_id == o && o2.count < 64,
+                    }).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if f.burn <= 0.0 && can_smelt {
+                if let Some(fuel) = f.fuel {
+                    let ticks = crafting::fuel_ticks(fuel.block_id);
+                    if ticks > 0 {
+                        f.burn_max = ticks as f32;
+                        f.burn = ticks as f32;
+                        let nf = if fuel.count <= 1 {
+                            None
+                        } else {
+                            Some(ItemStack { count: fuel.count - 1, ..fuel })
+                        };
+                        f.fuel = nf;
+                    }
+                }
+            }
+            if f.burn > 0.0 {
+                f.burn -= 1.0;
+                if can_smelt {
+                    f.cook += 1.0 / crafting::SMELT_TICKS as f32;
+                    if f.cook >= 1.0 {
+                        f.cook = 0.0;
+                        if let Some(inp) = f.input {
+                            let out_id = crafting::smelt_output(inp.block_id).unwrap();
+                            f.input = if inp.count <= 1 {
+                                None
+                            } else {
+                                Some(ItemStack { count: inp.count - 1, ..inp })
+                            };
+                            match &mut f.output {
+                                Some(o) => o.count += 1,
+                                None => f.output = Some(ItemStack { block_id: out_id, count: 1 }),
+                            }
+                            if f.last_player != 0 {
+                                xp_grants.push((f.last_player, 0.35));
+                            }
+                        }
+                    }
+                } else {
+                    f.cook = 0.0;
+                }
+            } else {
+                f.cook = 0.0;
+            }
+            if f.burn_max > 0.0 && f.burn <= 0.0 {
+                f.burn_max = 0.0;
+            }
+            let _ = pos;
+        }
+        for (pid, pts) in xp_grants {
+            if let Some(p) = self.players.get_mut(&pid) {
+                add_xp(p, pts);
+            }
+            self.sync_vitals(pid);
+        }
+        if self.tick % 10 == 0 {
+            for p in self.players.values() {
+                if let Some(pos) = p.open_furnace {
+                    open_updates.push((p.id, pos));
+                }
+            }
+            for (pid, pos) in open_updates {
+                self.send_furnace_state(pid, pos);
+            }
+        }
+    }
+
+    fn save_furnaces(&self) {
+        let path = self.config.world_path.join("furnaces.dat");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"MCF1");
+        buf.extend_from_slice(&(self.furnaces.len() as u32).to_le_bytes());
+        let mut entries: Vec<_> = self.furnaces.iter().collect();
+        entries.sort_by_key(|(p, _)| (p.x, p.y, p.z));
+        for (pos, f) in entries {
+            buf.extend_from_slice(&pos.x.to_le_bytes());
+            buf.extend_from_slice(&pos.y.to_le_bytes());
+            buf.extend_from_slice(&pos.z.to_le_bytes());
+            for slot in [f.input, f.fuel, f.output] {
+                match slot {
+                    Some(s) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&s.block_id.to_le_bytes());
+                        buf.push(s.count);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            buf.extend_from_slice(&f.cook.to_le_bytes());
+            buf.extend_from_slice(&f.burn.to_le_bytes());
+            buf.extend_from_slice(&f.burn_max.to_le_bytes());
+            buf.extend_from_slice(&f.last_player.to_le_bytes());
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, buf) {
+            eprintln!("[server] furnace save failed: {e}");
+        }
+    }
+
+    fn load_furnaces(&mut self) {
+        let path = self.config.world_path.join("furnaces.dat");
+        let Ok(buf) = std::fs::read(&path) else { return };
+        if buf.len() < 8 || &buf[0..4] != b"MCF1" {
+            return;
+        }
+        let n = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let mut off = 8usize;
+        let mut read = |off: &mut usize| -> Option<&[u8]> {
+            let s = buf.get(*off..*off + 1)?;
+            *off += 1;
+            Some(s)
+        };
+        let _ = &mut read;
+        for _ in 0..n {
+            if off + 12 > buf.len() {
+                break;
+            }
+            let x = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let y = i32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let z = i32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            off += 12;
+            let mut slots: [Option<ItemStack>; 3] = [None; 3];
+            let mut ok = true;
+            for slot in slots.iter_mut() {
+                if off >= buf.len() {
+                    ok = false;
+                    break;
+                }
+                let present = buf[off] != 0;
+                off += 1;
+                if present {
+                    if off + 3 > buf.len() {
+                        ok = false;
+                        break;
+                    }
+                    let block_id = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap());
+                    let count = buf[off + 2];
+                    off += 3;
+                    *slot = Some(ItemStack { block_id, count });
+                }
+            }
+            if !ok || off + 16 > buf.len() {
+                break;
+            }
+            let cook = f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let burn = f32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let burn_max = f32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            let last_player = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap());
+            off += 16;
+            self.furnaces.insert(
+                BlockPos::new(x, y, z),
+                FurnaceUnit {
+                    input: slots[0],
+                    fuel: slots[1],
+                    output: slots[2],
+                    cook,
+                    burn,
+                    burn_max,
+                    last_player,
+                },
+            );
+        }
+        println!("[server] loaded {} furnace(s)", self.furnaces.len());
     }
 
     fn tick_simulation(&mut self) {
@@ -1465,7 +1895,8 @@ impl Engine {
                 if fall > 3.5 {
                     let dmg = fall - 3.0;
                     if let Some(p) = self.players.get_mut(&pid) {
-                        p.health -= dmg;
+                        let ap = armor_points(p) as f32;
+                        p.health -= dmg * (1.0 - ap.min(20.0) * 0.04);
                         p.body.last_landing_fall = 0.0;
                         vitals_changed = true;
                     }
@@ -1575,6 +2006,7 @@ impl Engine {
             self.broadcast(m);
         }
         self.tick_entities(dt);
+        self.tick_furnaces();
 
         self.time_of_day = (self.time_of_day + 1) % 24000;
         if self.tick % 20 == 0 {
