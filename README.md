@@ -25,8 +25,14 @@ resource-pack format 104). Edition constants and the gameplay
 differences that follow from them (modern attack cooldown, gated
 registries, legacy vs modern pack layouts, 26.4 ice-cave content)
 live in `common/src/version.rs`. Networking between our client and
-our server uses a custom binary protocol (`common/src/protocol.rs`);
-a vanilla wire-protocol adapter is layered on these constants later.
+our server uses a custom binary protocol (`common/src/protocol.rs`).
+A vanilla wire-protocol adapter for **1.8.9** also lives in the
+server (`server/src/vanilla.rs`): offline login, status/ping,
+Join Game, chunk data, movement, digging/placement, chat and
+keepalive are translated to/from the shared authoritative
+simulation, so a stock 1.8.9 client can join. The 26.4 wire
+protocol currently answers status requests and refuses login
+with an explanatory disconnect.
 
 ## Layout
 
@@ -127,7 +133,7 @@ damage, health/hunger, LAN + internet multiplayer with UDP
 discovery, skin/resource-pack compatibility, and the vanilla
 menu/HUD flow.
 
-Planned next: vanilla wire-protocol adapters (1.8.9 / 26.4),
+Planned next: full 26.4 wire protocol,
 mobs and AI, crafting/furnace, redstone, projectiles, full model
 JSON interpretation for packs, sounds, Nether/End, Microsoft
 account authentication for online mode, greedy meshing.

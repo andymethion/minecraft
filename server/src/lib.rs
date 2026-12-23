@@ -11,6 +11,8 @@
 //! The same server runs embedded inside the client for singleplayer
 //! (loopback port), so solo and multiplayer share one code path.
 
+pub mod vanilla;
+
 use minecraft_common::anticheat;
 use minecraft_common::crafting;
 use minecraft_common::entity::MobKind;
@@ -120,6 +122,122 @@ struct MobUnit {
     attack_tick: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoKind {
+    Undecided,
+    Custom,
+    Vanilla189,
+    Vanilla264,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VanillaState {
+    Status,
+    Login,
+    Play,
+    Done,
+}
+
+struct VanillaSession {
+    state: VanillaState,
+    proto_version: i32,
+    player_id: u32,
+    uuid: [u8; 16],
+    spawned_players: HashSet<u32>,
+    spawned_mobs: HashSet<u32>,
+    keepalive_id: i64,
+    pending_dimension: Option<i32>,
+    target: Option<Vec3>,
+    yaw: f32,
+    pitch: f32,
+    sneak: bool,
+}
+
+impl Default for VanillaSession {
+    fn default() -> Self {
+        VanillaSession {
+            state: VanillaState::Login,
+            proto_version: 47,
+            player_id: 0,
+            uuid: [0; 16],
+            spawned_players: HashSet::new(),
+            spawned_mobs: HashSet::new(),
+            keepalive_id: 0,
+            pending_dimension: None,
+            target: None,
+            yaw: 0.0,
+            pitch: 0.0,
+            sneak: false,
+        }
+    }
+}
+
+fn uuid_for_name(name: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let h1 = minecraft_common::worldgen::hash64(name.bytes().fold(0xcbf2_9ce4u64, |a, b| {
+        (a ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    }));
+    let h2 = minecraft_common::worldgen::hash64(h1 ^ 0x9e37_79b9_7f4a_7c15);
+    out[0..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..16].copy_from_slice(&h2.to_be_bytes());
+    out[6] = (out[6] & 0x0f) | 0x30;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
+fn uuid_string(u: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+    )
+}
+
+enum Detect {
+    Pending,
+    Custom,
+    Vanilla { proto: i32, next_state: i32, consumed: usize },
+}
+
+fn detect_proto(buf: &[u8]) -> Detect {
+    if buf.len() < 3 {
+        return Detect::Pending;
+    }
+    let mut r = vanilla::Reader::new(buf);
+    let len = match r.varint() {
+        Ok(v) => v,
+        Err(_) => return Detect::Pending,
+    };
+    if !(0..=1_000_000).contains(&len) {
+        return Detect::Custom;
+    }
+    let header_len = r.pos;
+    if buf.len() < header_len + len as usize {
+        return Detect::Pending;
+    }
+    let packet = &buf[header_len..header_len + len as usize];
+    let consumed = header_len + len as usize;
+    let mut pr = vanilla::Reader::new(packet);
+    let Ok(id) = pr.varint() else { return Detect::Custom };
+    if id != 0 {
+        return Detect::Custom;
+    }
+    let Ok(proto) = pr.varint() else { return Detect::Custom };
+    if proto != 47 && proto != 778 {
+        return Detect::Custom;
+    }
+    if pr.string().is_err() {
+        return Detect::Custom;
+    }
+    if pr.take(2).is_err() {
+        return Detect::Custom;
+    }
+    let Ok(next_state) = pr.varint() else { return Detect::Custom };
+    if next_state != 1 && next_state != 2 {
+        return Detect::Custom;
+    }
+    Detect::Vanilla { proto, next_state, consumed }
+}
+
 struct Conn {
     stream: TcpStream,
     inbound: Vec<u8>,
@@ -127,6 +245,8 @@ struct Conn {
     player_id: Option<u32>,
     dead: bool,
     closing_after_flush: bool,
+    proto: ProtoKind,
+    vanilla: Option<VanillaSession>,
 }
 
 pub struct Engine {
@@ -300,6 +420,8 @@ pub fn serve_with_ready(
                         player_id: None,
                         dead: false,
                         closing_after_flush: false,
+                        proto: ProtoKind::Undecided,
+                        vanilla: None,
                     });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -541,22 +663,20 @@ impl Engine {
     }
 
     fn broadcast_in_dimension(&mut self, dim: i32, msg: ServerMessage) {
-        let payload = protocol::encode_server(&msg);
-        let mut frame = Vec::with_capacity(payload.len() + 4);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        let targets: Vec<u32> = self
-            .players
+        let targets: Vec<usize> = self
+            .conns
             .iter()
-            .filter(|(_, p)| p.dimension == dim)
-            .map(|(id, _)| *id)
+            .enumerate()
+            .filter(|(_, c)| {
+                c.player_id
+                    .and_then(|pid| self.players.get(&pid))
+                    .map(|p| p.dimension == dim)
+                    .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
             .collect();
-        for conn in self.conns.iter_mut() {
-            if let Some(pid) = conn.player_id {
-                if targets.contains(&pid) {
-                    conn.outbound.extend_from_slice(&frame);
-                }
-            }
+        for idx in targets {
+            self.append_msg(idx, &msg);
         }
     }
 
@@ -678,25 +798,54 @@ impl Engine {
         );
     }
 
-    fn send_to_player(&mut self, player_id: u32, msg: ServerMessage) {
-        let payload = protocol::encode_server(&msg);
-        for conn in self.conns.iter_mut() {
-            if conn.player_id == Some(player_id) {
+    fn append_packet(&mut self, idx: usize, payload: &[u8]) {
+        let framed = vanilla::frame_packet(payload);
+        self.conns[idx].outbound.extend_from_slice(&framed);
+    }
+
+    fn append_msg(&mut self, idx: usize, msg: &ServerMessage) {
+        match self.conns[idx].proto {
+            ProtoKind::Vanilla189 => {
+                let packets = self.translate_vanilla(idx, msg);
+                for pkt in packets {
+                    self.append_packet(idx, &pkt);
+                }
+            }
+            ProtoKind::Vanilla264 => {
+                // Login refusal was already sent at detection time.
+            }
+            _ => {
+                let payload = protocol::encode_server(msg);
+                let conn = &mut self.conns[idx];
                 conn.outbound.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                 conn.outbound.extend_from_slice(&payload);
             }
         }
     }
 
+    fn send_to_player(&mut self, player_id: u32, msg: ServerMessage) {
+        let targets: Vec<usize> = self
+            .conns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.player_id == Some(player_id))
+            .map(|(i, _)| i)
+            .collect();
+        for idx in targets {
+            self.append_msg(idx, &msg);
+        }
+    }
+
     fn broadcast(&mut self, msg: ServerMessage) {
-        let payload = protocol::encode_server(&msg);
-        let mut frame = Vec::with_capacity(payload.len() + 4);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        for conn in self.conns.iter_mut() {
-            if conn.player_id.is_some() {
-                conn.outbound.extend_from_slice(&frame);
-            }
+        let targets: Vec<usize> = self
+            .conns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.player_id.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        for idx in targets {
+            self.append_msg(idx, &msg);
         }
     }
 
@@ -712,16 +861,15 @@ impl Engine {
     }
 
     fn broadcast_except(&mut self, except_id: u32, msg: ServerMessage) {
-        let payload = protocol::encode_server(&msg);
-        let mut frame = Vec::with_capacity(payload.len() + 4);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        for conn in self.conns.iter_mut() {
-            if let Some(pid) = conn.player_id {
-                if pid != except_id {
-                    conn.outbound.extend_from_slice(&frame);
-                }
-            }
+        let targets: Vec<usize> = self
+            .conns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.player_id.map(|pid| pid != except_id).unwrap_or(false))
+            .map(|(i, _)| i)
+            .collect();
+        for idx in targets {
+            self.append_msg(idx, &msg);
         }
     }
 
@@ -782,41 +930,594 @@ impl Engine {
             }
         }
 
-        // Parse complete frames.
-        let mut messages: Vec<ClientMessage> = Vec::new();
-        {
-            let inbound = &mut self.conns[idx].inbound;
-            loop {
-                if inbound.len() < 4 {
-                    break;
+        // Protocol detection on the first bytes of the stream:
+        // vanilla handshake (VarInt framed) vs our u32 framing.
+        if self.conns[idx].proto == ProtoKind::Undecided {
+            match detect_proto(&self.conns[idx].inbound) {
+                Detect::Pending => {
+                    return;
                 }
-                let len = u32::from_le_bytes(inbound[0..4].try_into().unwrap()) as usize;
-                if len > protocol::MAX_FRAME {
-                    to_disconnect = true;
-                    break;
+                Detect::Custom => {
+                    self.conns[idx].proto = ProtoKind::Custom;
                 }
-                if inbound.len() < 4 + len {
-                    break;
+                Detect::Vanilla { proto, next_state, consumed } => {
+                    self.conns[idx].inbound.drain(..consumed);
+                    let mut session = VanillaSession::default();
+                    session.proto_version = proto;
+                    session.state = if next_state == 1 {
+                        VanillaState::Status
+                    } else {
+                        VanillaState::Login
+                    };
+                    if proto == 47 {
+                        self.conns[idx].proto = ProtoKind::Vanilla189;
+                        self.conns[idx].vanilla = Some(session);
+                    } else if next_state == 2 {
+                        // 26.4 wire protocol is not implemented yet:
+                        // refuse login politely (status still works).
+                        self.conns[idx].proto = ProtoKind::Vanilla264;
+                        self.conns[idx].vanilla = Some(session);
+                        let mut payload = Vec::new();
+                        vanilla::write_varint(&mut payload, 0x00);
+                        vanilla::write_string(
+                            &mut payload,
+                            &format!(
+                                "{{\"text\":\"{}\"}}",
+                                vanilla::escape_json(
+                                    "Minecraft 26.4 wire protocol is not yet available on this server. Use 1.8.9 or the Rust client."
+                                )
+                            ),
+                        );
+                        let framed = vanilla::frame_packet(&payload);
+                        self.conns[idx].outbound.extend_from_slice(&framed);
+                        self.conns[idx].closing_after_flush = true;
+                        return;
+                    } else {
+                        self.conns[idx].proto = ProtoKind::Vanilla264;
+                        self.conns[idx].vanilla = Some(session);
+                    }
                 }
-                let payload: Vec<u8> = inbound.drain(..4 + len).collect();
-                match protocol::decode_client(&payload[4..]) {
-                    Ok(m) => messages.push(m),
-                    Err(e) => {
-                        eprintln!("[server] bad packet from conn {idx}: {e}");
-                        to_disconnect = true;
+            }
+        }
+
+        match self.conns[idx].proto {
+            ProtoKind::Vanilla189 | ProtoKind::Vanilla264 => {
+                // VarInt-framed vanilla packets.
+                loop {
+                    let frame: Option<Vec<u8>> = {
+                        let inbound = &self.conns[idx].inbound;
+                        let mut r = vanilla::Reader::new(inbound);
+                        match r.varint() {
+                            Ok(len) => {
+                                if len < 0 || len as usize > 2_000_000 {
+                                    to_disconnect = true;
+                                    None
+                                } else if r.pos + len as usize <= inbound.len() {
+                                    Some(inbound[r.pos..r.pos + len as usize].to_vec())
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    let Some(payload) = frame else { break };
+                    // Drain header+payload (recompute header size).
+                    let header_len = {
+                        let mut r = vanilla::Reader::new(&self.conns[idx].inbound);
+                        let _ = r.varint();
+                        r.pos
+                    };
+                    self.conns[idx].inbound.drain(..header_len + payload.len());
+                    self.handle_vanilla_packet(idx, &payload);
+                    if self.conns[idx].dead {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                // Parse complete custom frames.
+                let mut messages: Vec<ClientMessage> = Vec::new();
+                {
+                    let inbound = &mut self.conns[idx].inbound;
+                    loop {
+                        if inbound.len() < 4 {
+                            break;
+                        }
+                        let len = u32::from_le_bytes(inbound[0..4].try_into().unwrap()) as usize;
+                        if len > protocol::MAX_FRAME {
+                            to_disconnect = true;
+                            break;
+                        }
+                        if inbound.len() < 4 + len {
+                            break;
+                        }
+                        let payload: Vec<u8> = inbound.drain(..4 + len).collect();
+                        match protocol::decode_client(&payload[4..]) {
+                            Ok(m) => messages.push(m),
+                            Err(e) => {
+                                eprintln!("[server] bad packet from conn {idx}: {e}");
+                                to_disconnect = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for msg in messages {
+                    self.handle_client_message(idx, msg);
+                    if self.conns[idx].dead {
                         break;
                     }
                 }
             }
         }
-        for msg in messages {
-            self.handle_client_message(idx, msg);
-            if self.conns[idx].dead {
-                break;
-            }
-        }
         if to_disconnect {
             self.conns[idx].dead = true;
+        }
+    }
+
+    /// Translate one custom-protocol server message into zero or
+    /// more vanilla 1.8.9 play packets for this connection.
+    fn translate_vanilla(&mut self, idx: usize, msg: &ServerMessage) -> Vec<Vec<u8>> {
+        let Some(session) = &self.conns[idx].vanilla else { return Vec::new() };
+        let self_id = session.player_id;
+        match msg {
+            ServerMessage::Welcome {
+                player_id,
+                gamemode,
+                hardcore,
+                dimension,
+                spawn,
+                ..
+            } => {
+                let maxp = self.config.max_players.min(255) as u8;
+                let mode_byte = gamemode.id() | if *hardcore && *gamemode == GameMode::Survival { 8 } else { 0 };
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.player_id = *player_id;
+                    s.state = VanillaState::Play;
+                    s.target = Some(*spawn);
+                }
+                vec![
+                    vanilla::join_game_packet(*player_id, mode_byte, *dimension, maxp),
+                    vanilla::position_packet(*spawn, 0.0, 0.0, true),
+                ]
+            }
+            ServerMessage::ChunkData { cx, cz, data } => {
+                match minecraft_common::world::Chunk::deserialize(data) {
+                    Ok(chunk) => vec![vanilla::chunk_data_packet(*cx, *cz, &chunk)],
+                    Err(_) => Vec::new(),
+                }
+            }
+            ServerMessage::ChunkUnload { .. } => Vec::new(),
+            ServerMessage::BlockUpdate { pos, block_id } => {
+                vec![vanilla::block_change_packet(*pos, *block_id)]
+            }
+            ServerMessage::PlayerJoined {
+                player_id,
+                username,
+                pos,
+                yaw,
+                ..
+            } => {
+                if *player_id == self_id {
+                    return Vec::new();
+                }
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.spawned_players.insert(*player_id);
+                }
+                vec![vanilla::spawn_player_packet(
+                    *player_id,
+                    &uuid_for_name(username),
+                    *pos,
+                    *yaw,
+                    0.0,
+                )]
+            }
+            ServerMessage::PlayerLeft { player_id } => {
+                let was = self
+                    .conns[idx]
+                    .vanilla
+                    .as_mut()
+                    .map(|s| s.spawned_players.remove(player_id))
+                    .unwrap_or(false);
+                if was {
+                    vec![vanilla::destroy_entities_packet(&[*player_id])]
+                } else {
+                    Vec::new()
+                }
+            }
+            ServerMessage::PlayerMoved {
+                player_id,
+                pos,
+                yaw,
+                pitch,
+                on_ground,
+                ..
+            } => {
+                if *player_id == self_id {
+                    return Vec::new();
+                }
+                let spawned = self
+                    .conns[idx]
+                    .vanilla
+                    .as_ref()
+                    .map(|s| s.spawned_players.contains(player_id))
+                    .unwrap_or(false);
+                if spawned {
+                    vec![vanilla::entity_teleport_packet(*player_id, *pos, *yaw, *pitch, *on_ground)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ServerMessage::Chat { sender, text } => {
+                vec![vanilla::chat_packet(&format!("<{sender}> {text}"))]
+            }
+            ServerMessage::System { text } => vec![vanilla::chat_packet(text)],
+            ServerMessage::Correction { pos, yaw, pitch, .. } => {
+                if let Some(dim) = self
+                    .conns[idx]
+                    .vanilla
+                    .as_mut()
+                    .and_then(|s| s.pending_dimension.take())
+                {
+                    let mode = self
+                        .conns[idx]
+                        .vanilla
+                        .as_ref()
+                        .and_then(|s| self.players.get(&s.player_id))
+                        .map(|p| p.gamemode.id())
+                        .unwrap_or(0);
+                    vec![
+                        vanilla::respawn_packet(dim, mode),
+                        vanilla::position_packet(*pos, *yaw, *pitch, true),
+                    ]
+                } else {
+                    vec![vanilla::position_packet(*pos, *yaw, *pitch, true)]
+                }
+            }
+            ServerMessage::DimensionChange { dimension } => {
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.pending_dimension = Some(*dimension);
+                }
+                Vec::new()
+            }
+            ServerMessage::PlayerVitals { health, hunger, .. } => {
+                vec![vanilla::update_health_packet(*health, *hunger)]
+            }
+            ServerMessage::InventorySync { inventory, .. } => {
+                // Window Items (window 0) + held-slot change.
+                let mut p = Vec::new();
+                vanilla::write_varint(&mut p, 0x30);
+                vanilla::write_varint(&mut p, 0);
+                p.extend_from_slice(&36i16.to_be_bytes());
+                for slot in inventory.slots.iter() {
+                    match slot {
+                        Some(s) => {
+                            let legacy = block::def(s.block_id)
+                                .and_then(|d| d.legacy_id)
+                                .or_else(|| match s.block_id {
+                                    block::ITEM_RAW_IRON => Some(15),
+                                    block::ITEM_RAW_GOLD => Some(14),
+                                    _ => None,
+                                });
+                            match legacy {
+                                Some(lid) => {
+                                    p.extend_from_slice(&(lid as i16).to_be_bytes());
+                                    p.push(s.count);
+                                    p.extend_from_slice(&0i16.to_be_bytes());
+                                    p.push(0); // empty NBT compound
+                                }
+                                None => p.extend_from_slice(&(-1i16).to_be_bytes()),
+                            }
+                        }
+                        None => p.extend_from_slice(&(-1i16).to_be_bytes()),
+                    }
+                }
+                vec![p, vanilla::held_item_change_packet(inventory.selected as u8)]
+            }
+            ServerMessage::TimeSync { time } => vec![vanilla::time_update_packet(*time)],
+            ServerMessage::EntitySpawn {
+                entity_id,
+                kind,
+                pos,
+                yaw,
+            } => {
+                let mob_type = match MobKind::from_id(*kind) {
+                    Some(MobKind::Pig) => 90u8,
+                    Some(MobKind::Cow) => 92,
+                    Some(MobKind::Sheep) => 91,
+                    Some(MobKind::Chicken) => 93,
+                    _ => 54, // zombie / piglin zombie
+                };
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.spawned_mobs.insert(*entity_id);
+                }
+                vec![vanilla::spawn_mob_packet(*entity_id, mob_type, *pos, *yaw, 0.0)]
+            }
+            ServerMessage::EntityMove {
+                entity_id,
+                pos,
+                yaw,
+                pitch,
+                on_ground,
+                ..
+            } => {
+                let spawned = self
+                    .conns[idx]
+                    .vanilla
+                    .as_ref()
+                    .map(|s| s.spawned_mobs.contains(entity_id))
+                    .unwrap_or(false);
+                if spawned {
+                    vec![vanilla::entity_teleport_packet(*entity_id, *pos, *yaw, *pitch, *on_ground)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ServerMessage::EntityDespawn { entity_id } => {
+                let was_mob = self
+                    .conns[idx]
+                    .vanilla
+                    .as_mut()
+                    .map(|s| s.spawned_mobs.remove(entity_id))
+                    .unwrap_or(false);
+                let was_player = self
+                    .conns[idx]
+                    .vanilla
+                    .as_mut()
+                    .map(|s| s.spawned_players.remove(entity_id))
+                    .unwrap_or(false);
+                if was_mob || was_player {
+                    vec![vanilla::destroy_entities_packet(&[*entity_id])]
+                } else {
+                    Vec::new()
+                }
+            }
+            ServerMessage::Kick { reason } => vec![vanilla::disconnect_packet(reason)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn vanilla_status_json(&self, proto_version: i32) -> String {
+        let version_name = if proto_version == 47 { "1.8.9" } else { "26.4" };
+        let mut sample = String::new();
+        for p in self.players.values().take(4) {
+            if !sample.is_empty() {
+                sample.push(',');
+            }
+            sample.push_str(&format!(
+                "{{\"name\":\"{}\",\"id\":\"{}\"}}",
+                vanilla::escape_json(&p.username),
+                uuid_string(&uuid_for_name(&p.username))
+            ));
+        }
+        format!(
+            "{{\"version\":{{\"name\":\"{version_name}\",\"protocol\":{proto_version}}},\"players\":{{\"max\":{},\"online\":{},\"sample\":[{}]}},\"description\":{{\"text\":\"{}\"}}}}",
+            self.config.max_players,
+            self.players.len(),
+            sample,
+            vanilla::escape_json(&self.config.motd)
+        )
+    }
+
+    fn handle_vanilla_packet(&mut self, idx: usize, payload: &[u8]) {
+        let (state, proto_version) = match &self.conns[idx].vanilla {
+            Some(s) => (s.state, s.proto_version),
+            None => return,
+        };
+        let mut r = vanilla::Reader::new(payload);
+        let id = match r.varint() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        match state {
+            VanillaState::Status => match id {
+                0x00 => {
+                    let json = self.vanilla_status_json(proto_version);
+                    let mut p = Vec::new();
+                    vanilla::write_varint(&mut p, 0x00);
+                    vanilla::write_string(&mut p, &json);
+                    self.append_packet(idx, &p);
+                }
+                0x01 => {
+                    if let Ok(v) = r.i64() {
+                        let mut p = Vec::new();
+                        vanilla::write_varint(&mut p, 0x01);
+                        p.extend_from_slice(&v.to_be_bytes());
+                        self.append_packet(idx, &p);
+                    }
+                    if let Some(s) = &mut self.conns[idx].vanilla {
+                        s.state = VanillaState::Done;
+                    }
+                    self.conns[idx].closing_after_flush = true;
+                }
+                _ => {}
+            },
+            VanillaState::Login => {
+                if id != 0x00 {
+                    return;
+                }
+                let Ok(name) = r.string() else { return };
+                let name: String = name.chars().take(16).collect();
+                if name.is_empty() {
+                    return;
+                }
+                let uuid = uuid_for_name(&name);
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.uuid = uuid;
+                    s.state = VanillaState::Play;
+                }
+                // Login Success (login state 0x02): UUID + username.
+                let mut p = Vec::new();
+                vanilla::write_varint(&mut p, 0x02);
+                p.extend_from_slice(&uuid);
+                vanilla::write_string(&mut p, &name);
+                self.append_packet(idx, &p);
+                // Create the player through the shared hello path;
+                // the Welcome translation sends Join Game + spawn.
+                let version = if proto_version == 47 {
+                    TargetVersion::Legacy189
+                } else {
+                    TargetVersion::Modern264
+                };
+                self.handle_hello(idx, &name, version, Vec::new());
+            }
+            VanillaState::Play => {
+                let Some(pid) = self.conns[idx].player_id else { return };
+                match id {
+                    0x00 => {
+                        let _ = r.varint(); // keepalive echo: ignore
+                    }
+                    0x01 => {
+                        if let Ok(text) = r.string() {
+                            self.handle_chat(pid, &text);
+                        }
+                    }
+                    0x03 => {
+                        let _ = r.bool_();
+                    }
+                    0x04 => {
+                        if let (Ok(x), Ok(y), Ok(z)) = (r.f64(), r.f64(), r.f64()) {
+                            let _ = r.bool_();
+                            if let Some(s) = &mut self.conns[idx].vanilla {
+                                s.target = Some(Vec3::new(x as f32, y as f32, z as f32));
+                            }
+                        }
+                    }
+                    0x05 => {
+                        if let (Ok(x), Ok(y), Ok(z), Ok(yaw), Ok(pitch)) =
+                            (r.f64(), r.f64(), r.f64(), r.f32(), r.f32())
+                        {
+                            let _ = r.bool_();
+                            if let Some(s) = &mut self.conns[idx].vanilla {
+                                s.target = Some(Vec3::new(x as f32, y as f32, z as f32));
+                                s.yaw = yaw.to_radians();
+                                s.pitch = pitch.to_radians();
+                            }
+                        }
+                    }
+                    0x06 => {
+                        if let (Ok(yaw), Ok(pitch)) = (r.f32(), r.f32()) {
+                            let _ = r.bool_();
+                            if let Some(s) = &mut self.conns[idx].vanilla {
+                                s.yaw = yaw.to_radians();
+                                s.pitch = pitch.to_radians();
+                                if s.target.is_none() {
+                                    if let Some(p) = self.players.get(&pid) {
+                                        s.target = Some(p.body.pos);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    0x07 => {
+                        let status = r.varint().unwrap_or(-1);
+                        let pos = BlockPos::new(
+                            r.i32().unwrap_or(0),
+                            r.i32().unwrap_or(0),
+                            r.i32().unwrap_or(0),
+                        );
+                        let face = r.u8().unwrap_or(0);
+                        match status {
+                            0 => self.handle_start_mining(pid, pos),
+                            2 => self.handle_finish_mining(pid, pos, face),
+                            _ => {}
+                        }
+                    }
+                    0x08 => {
+                        let pos = BlockPos::new(
+                            r.i32().unwrap_or(0),
+                            r.i32().unwrap_or(0),
+                            r.i32().unwrap_or(0),
+                        );
+                        let face = r.u8().unwrap_or(255);
+                        if face != 255 {
+                            let mut held: Option<u16> = None;
+                            if let Ok(item_id) = r.i16() {
+                                if item_id != -1 {
+                                    let _ = r.u8();
+                                    let _ = r.i16();
+                                    if vanilla::skip_nbt_compound(&mut r).is_err() {
+                                        return;
+                                    }
+                                    held = vanilla::from_legacy_id(item_id as u16);
+                                }
+                            }
+                            let dim = self.players[&pid].dimension;
+                            let target_id = self.world_for(dim).get_block(pos);
+                            if target_id == block::FURNACE {
+                                self.handle_open_furnace(pid, pos);
+                            } else if matches!(
+                                target_id,
+                                block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED
+                            ) {
+                                self.handle_interact(pid, pos);
+                            } else if let Some(our_id) = held.filter(|id| *id < 1000) {
+                                self.handle_place(pid, pos, face, our_id);
+                            } else if held.is_none() {
+                                // Empty hand on the client: place from the
+                                // server-side selected stack (blocks only).
+                                let sel = self
+                                    .players
+                                    .get(&pid)
+                                    .and_then(|p| p.inventory.selected_stack())
+                                    .map(|s| s.block_id)
+                                    .filter(|id| *id < 1000);
+                                if let Some(our_id) = sel {
+                                    self.handle_place(pid, pos, face, our_id);
+                                }
+                            }
+                        }
+                    }
+                    0x09 => {
+                        if let Ok(slot) = r.i16() {
+                            if let Some(p) = self.players.get_mut(&pid) {
+                                p.inventory.select((slot.max(0) as usize).min(8));
+                            }
+                        }
+                    }
+                    0x02 => {
+                        let target = r.varint().unwrap_or(0);
+                        let action = r.varint().unwrap_or(0);
+                        let _ = r.bool_();
+                        if action == 1 && target > 0 {
+                            self.handle_attack(pid, target as u32);
+                        }
+                    }
+                    0x0b => {
+                        let _entity = r.varint().unwrap_or(0);
+                        let action = r.varint().unwrap_or(0);
+                        let _aux = r.varint().unwrap_or(0);
+                        if let Some(s) = &mut self.conns[idx].vanilla {
+                            match action {
+                                0 => s.sneak = true,
+                                1 => s.sneak = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    0x0d => {
+                        let _ = r.varint();
+                        if let Some(p) = self.players.get_mut(&pid) {
+                            p.open_furnace = None;
+                        }
+                    }
+                    0x13 => {
+                        if let Ok(flags) = r.u8() {
+                            let fly = flags & 0x02 != 0;
+                            if let Some(p) = self.players.get_mut(&pid) {
+                                if fly && p.gamemode.can_fly() {
+                                    p.flying = true;
+                                } else if !fly {
+                                    p.flying = false;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            VanillaState::Done => {}
         }
     }
 
@@ -1098,10 +1799,7 @@ impl Engine {
     }
 
     fn send_conn(&mut self, idx: usize, msg: ServerMessage) {
-        let payload = protocol::encode_server(&msg);
-        let conn = &mut self.conns[idx];
-        conn.outbound.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        conn.outbound.extend_from_slice(&payload);
+        self.append_msg(idx, &msg);
     }
 
     fn handle_chat(&mut self, pid: u32, text: &str) {
@@ -2760,10 +3458,43 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
 
         for pid in ids {
             // Clone what we need to avoid holding borrows.
-            let (intent, gamemode, was_dead, dim) = {
+            let (mut intent, gamemode, was_dead, dim) = {
                 let p = &self.players[&pid];
                 (p.intent, p.gamemode, p.dead, p.dimension)
             };
+            // Vanilla 1.8.9 clients report positions, not intent:
+            // derive intent from the reported delta each tick so the
+            // shared simulation (and anti-cheat) still applies.
+            {
+                let vdata = self.conns.iter().find_map(|c| {
+                    if c.player_id == Some(pid) && c.proto == ProtoKind::Vanilla189 {
+                        c.vanilla.as_ref().map(|s| (s.target, s.yaw, s.pitch, s.sneak))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((Some(tpos), tyaw, tpitch, sneak)) = vdata {
+                    let ppos = self.players[&pid].body.pos;
+                    let delta = tpos - ppos;
+                    let fwd = physics::forward_flat(tyaw);
+                    let right = physics::right_flat(tyaw);
+                    let fwd_amt = delta.x * fwd.x + delta.z * fwd.z;
+                    let right_amt = delta.x * right.x + delta.z * right.z;
+                    let speed_h = (delta.x * delta.x + delta.z * delta.z).sqrt() / dt;
+                    intent = MoveIntent {
+                        forward: (fwd_amt / (5.61 * dt)).clamp(-1.0, 1.0),
+                        strafe: (right_amt / (5.61 * dt)).clamp(-1.0, 1.0),
+                        jump: delta.y > 0.03,
+                        sneak,
+                        sprint: speed_h > 4.6,
+                        fly_up: delta.y > 0.03,
+                        fly_down: delta.y < -0.03,
+                        fly_toggle: false,
+                        yaw: tyaw,
+                        pitch: tpitch,
+                    };
+                }
+            }
             let mut flying = self.players[&pid].flying;
             let mut body = self.players[&pid].body;
             physics::drive_body(self.world_for(dim), &mut body, intent, gamemode, &mut flying, dt);
@@ -2981,6 +3712,30 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
     }
 
     fn flush_all(&mut self) {
+        // Vanilla keepalives every 10 seconds (200 ticks).
+        if self.tick > 0 && self.tick % 200 == 0 {
+            let targets: Vec<usize> = self
+                .conns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.proto == ProtoKind::Vanilla189
+                        && c.vanilla.as_ref().map(|s| s.state) == Some(VanillaState::Play)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for idx in targets {
+                let kid = {
+                    let s = self.conns[idx].vanilla.as_mut().unwrap();
+                    s.keepalive_id += 1;
+                    s.keepalive_id
+                };
+                let mut payload = Vec::new();
+                vanilla::write_varint(&mut payload, 0x00);
+                vanilla::write_varint(&mut payload, kid as i32);
+                self.append_packet(idx, &payload);
+            }
+        }
         for conn in self.conns.iter_mut() {
             if conn.outbound.is_empty() {
                 continue;
