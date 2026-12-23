@@ -1251,6 +1251,9 @@ impl App {
                     self.game.furnace_open = None;
                 }
             }
+            // Chest windows for the custom client are not built yet;
+            // the server still tracks authoritative chest state.
+            ServerMessage::ChestState { .. } | ServerMessage::ChestClose { .. } => {}
             ServerMessage::DimensionChange { dimension } => {
                 self.game.dimension = dimension;
                 if !self.game.dim_worlds.contains_key(&dimension) {

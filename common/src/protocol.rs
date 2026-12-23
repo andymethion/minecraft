@@ -210,6 +210,13 @@ pub enum ServerMessage {
     FurnaceClose {
         pos: BlockPos,
     },
+    ChestState {
+        pos: BlockPos,
+        slots: [Option<ItemStack>; 27],
+    },
+    ChestClose {
+        pos: BlockPos,
+    },
     DimensionChange {
         dimension: i32,
     },
@@ -731,6 +738,24 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.u8(0x96);
             w.i32(*dimension);
         }
+        ServerMessage::ChestState { pos, slots } => {
+            w.u8(0x97);
+            w.blockpos(*pos);
+            for slot in slots.iter() {
+                match slot {
+                    Some(s) => {
+                        w.bool_(true);
+                        w.u16(s.block_id);
+                        w.u8(s.count);
+                    }
+                    None => w.bool_(false),
+                }
+            }
+        }
+        ServerMessage::ChestClose { pos } => {
+            w.u8(0x98);
+            w.blockpos(*pos);
+        }
     }
     w.buf
 }
@@ -856,6 +881,22 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
         }
         0x95 => ServerMessage::FurnaceClose { pos: r.blockpos()? },
         0x96 => ServerMessage::DimensionChange { dimension: r.i32()? },
+        0x97 => {
+            let pos = r.blockpos()?;
+            let mut slots: [Option<ItemStack>; 27] = [None; 27];
+            for slot in slots.iter_mut() {
+                *slot = if r.bool_()? {
+                    Some(ItemStack {
+                        block_id: r.u16()?,
+                        count: r.u8()?,
+                    })
+                } else {
+                    None
+                };
+            }
+            ServerMessage::ChestState { pos, slots }
+        }
+        0x98 => ServerMessage::ChestClose { pos: r.blockpos()? },
         other => return Err(format!("unknown server message id {other:#x}")),
     })
 }
@@ -995,6 +1036,17 @@ mod tests {
                 burn_progress: 0.9,
             },
             ServerMessage::FurnaceClose { pos: BlockPos::new(1, 64, 2) },
+            ServerMessage::ChestState {
+                pos: BlockPos::new(3, 65, 4),
+                slots: std::array::from_fn(|i| {
+                    if i == 0 {
+                        Some(ItemStack { block_id: 4, count: 64 })
+                    } else {
+                        None
+                    }
+                }),
+            },
+            ServerMessage::ChestClose { pos: BlockPos::new(3, 65, 4) },
             ServerMessage::DimensionChange { dimension: -1 },
         ];
         for m in msgs {
