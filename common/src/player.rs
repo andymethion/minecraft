@@ -172,6 +172,30 @@ impl Inventory {
         false
     }
 
+    /// Remove exactly `count` of an item; all-or-nothing.
+    pub fn take_n(&mut self, block_id: u16, count: u8) -> bool {
+        if self.count_of(block_id) < count as u32 {
+            return false;
+        }
+        let mut remaining = count;
+        for slot in self.slots.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(s) = slot {
+                if s.block_id == block_id {
+                    let take = remaining.min(s.count);
+                    s.count -= take;
+                    remaining -= take;
+                    if s.count == 0 {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn selected_stack(&self) -> Option<ItemStack> {
         self.slots[self.selected]
     }

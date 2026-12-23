@@ -45,6 +45,22 @@ pub const POLISHED_CALCITE: u16 = 34;
 pub const CHISELED_PACKED_ICE: u16 = 35;
 pub const PACKED_ICE_BRICKS: u16 = 36;
 pub const SNOW_BRICKS: u16 = 37;
+pub const WOOL: u16 = 38;
+
+// Item IDs (non-block items share the stack ID space, >= 1000).
+pub const ITEM_STICK: u16 = 1000;
+pub const ITEM_WOODEN_PICKAXE: u16 = 1001;
+pub const ITEM_RAW_PORKCHOP: u16 = 1002;
+pub const ITEM_COOKED_PORKCHOP: u16 = 1003;
+pub const ITEM_RAW_BEEF: u16 = 1004;
+pub const ITEM_COOKED_BEEF: u16 = 1005;
+pub const ITEM_LEATHER: u16 = 1006;
+pub const ITEM_FEATHER: u16 = 1007;
+pub const ITEM_RAW_CHICKEN: u16 = 1008;
+pub const ITEM_COOKED_CHICKEN: u16 = 1009;
+pub const ITEM_RAW_MUTTON: u16 = 1010;
+pub const ITEM_COOKED_MUTTON: u16 = 1011;
+pub const ITEM_ROTTEN_FLESH: u16 = 1012;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDef {
@@ -138,6 +154,21 @@ pub const DEFS: &[BlockDef] = &[
     d(CHISELED_PACKED_ICE, "minecraft:chiseled_packed_ice", "Chiseled Packed Ice", true, true, false, 0.9, None, true, "chiseled_packed_ice", "chiseled_packed_ice", "chiseled_packed_ice"),
     d(PACKED_ICE_BRICKS, "minecraft:packed_ice_bricks", "Packed Ice Bricks", true, true, false, 0.9, None, true, "packed_ice_bricks", "packed_ice_bricks", "packed_ice_bricks"),
     d(SNOW_BRICKS, "minecraft:snow_bricks", "Snow Bricks", true, true, false, 0.9, None, true, "snow_bricks", "snow_bricks", "snow_bricks"),
+    d(WOOL, "minecraft:white_wool", "White Wool", true, true, false, 0.45, Some(35), false, "wool", "wool", "wool"),
+    // Items (not placeable blocks): solid=false, tiles resolve to "missing".
+    d(ITEM_STICK, "minecraft:stick", "Stick", false, false, false, 0.0, Some(280), false, "missing", "missing", "missing"),
+    d(ITEM_WOODEN_PICKAXE, "minecraft:wooden_pickaxe", "Wooden Pickaxe", false, false, false, 0.0, Some(274), false, "missing", "missing", "missing"),
+    d(ITEM_RAW_PORKCHOP, "minecraft:porkchop", "Raw Porkchop", false, false, false, 0.0, Some(319), false, "missing", "missing", "missing"),
+    d(ITEM_COOKED_PORKCHOP, "minecraft:cooked_porkchop", "Cooked Porkchop", false, false, false, 0.0, Some(320), false, "missing", "missing", "missing"),
+    d(ITEM_RAW_BEEF, "minecraft:beef", "Raw Beef", false, false, false, 0.0, Some(363), false, "missing", "missing", "missing"),
+    d(ITEM_COOKED_BEEF, "minecraft:cooked_beef", "Cooked Beef", false, false, false, 0.0, Some(364), false, "missing", "missing", "missing"),
+    d(ITEM_LEATHER, "minecraft:leather", "Leather", false, false, false, 0.0, Some(334), false, "missing", "missing", "missing"),
+    d(ITEM_FEATHER, "minecraft:feather", "Feather", false, false, false, 0.0, Some(288), false, "missing", "missing", "missing"),
+    d(ITEM_RAW_CHICKEN, "minecraft:chicken", "Raw Chicken", false, false, false, 0.0, Some(365), false, "missing", "missing", "missing"),
+    d(ITEM_COOKED_CHICKEN, "minecraft:cooked_chicken", "Cooked Chicken", false, false, false, 0.0, Some(366), false, "missing", "missing", "missing"),
+    d(ITEM_RAW_MUTTON, "minecraft:mutton", "Raw Mutton", false, false, false, 0.0, Some(424), false, "missing", "missing", "missing"),
+    d(ITEM_COOKED_MUTTON, "minecraft:cooked_mutton", "Cooked Mutton", false, false, false, 0.0, Some(425), false, "missing", "missing", "missing"),
+    d(ITEM_ROTTEN_FLESH, "minecraft:rotten_flesh", "Rotten Flesh", false, false, false, 0.0, Some(367), false, "missing", "missing", "missing"),
 ];
 
 pub fn def(id: u16) -> Option<&'static BlockDef> {

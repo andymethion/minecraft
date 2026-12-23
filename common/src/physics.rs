@@ -30,6 +30,8 @@ pub struct Body {
     pub yaw: f32,
     pub pitch: f32,
     pub on_ground: bool,
+    pub half_width: f32,
+    pub height: f32,
     /// Distance fallen since leaving the ground (for fall damage).
     pub fall_distance: f32,
     /// Fall distance at the moment of the last landing.
@@ -45,6 +47,8 @@ impl Body {
             yaw: 0.0,
             pitch: 0.0,
             on_ground: false,
+            half_width: PLAYER_HALF_WIDTH,
+            height: PLAYER_HEIGHT,
             fall_distance: 0.0,
             last_landing_fall: 0.0,
             in_water: false,
@@ -75,17 +79,9 @@ pub fn right_flat(yaw: f32) -> Vec3 {
     Vec3::new(yaw.cos(), 0.0, -yaw.sin())
 }
 
-fn collides(world: &World, pos: Vec3) -> bool {
-    let min = Vec3::new(
-        pos.x - PLAYER_HALF_WIDTH,
-        pos.y,
-        pos.z - PLAYER_HALF_WIDTH,
-    );
-    let max = Vec3::new(
-        pos.x + PLAYER_HALF_WIDTH,
-        pos.y + PLAYER_HEIGHT,
-        pos.z + PLAYER_HALF_WIDTH,
-    );
+fn collides(world: &World, pos: Vec3, half_width: f32, height: f32) -> bool {
+    let min = Vec3::new(pos.x - half_width, pos.y, pos.z - half_width);
+    let max = Vec3::new(pos.x + half_width, pos.y + height, pos.z + half_width);
     let x0 = min.x.floor() as i32;
     let y0 = min.y.floor() as i32;
     let z0 = min.z.floor() as i32;
@@ -122,7 +118,7 @@ fn move_axis(world: &World, body: &mut Body, axis: usize, amount: f32) -> bool {
         1 => trial.y += amount,
         _ => trial.z += amount,
     }
-    if !collides(world, trial) {
+    if !collides(world, trial, body.half_width, body.height) {
         body.pos = trial;
         return false;
     }
@@ -136,7 +132,7 @@ fn move_axis(world: &World, body: &mut Body, axis: usize, amount: f32) -> bool {
             1 => p.y = start.y + amount * mid,
             _ => p.z = start.z + amount * mid,
         }
-        if collides(world, p) {
+        if collides(world, p, body.half_width, body.height) {
             hi = mid;
         } else {
             lo = mid;
@@ -203,7 +199,7 @@ pub fn step(world: &World, body: &mut Body, dt: f32, apply_gravity: bool) {
     // Ground probe: standing exactly on a block counts as grounded.
     if body.vel.y <= 0.0 {
         let probe = body.pos + Vec3::new(0.0, -0.02, 0.0);
-        if collides(world, probe) {
+        if collides(world, probe, body.half_width, body.height) {
             body.on_ground = true;
         }
     }

@@ -134,8 +134,15 @@ fn select_resource_pack(cli: &Cli) -> ResourcePackInfo {
             dirs.push(parent.join("resourcepacks"));
         }
     }
+    let preferred = std::fs::read_to_string("selected_pack.txt").ok().map(|s| s.trim().to_string());
     for dir in &dirs {
-        for candidate in discover_packs(dir) {
+        let mut candidates = discover_packs(dir);
+        if let Some(want) = &preferred {
+            candidates.sort_by_key(|c| {
+                c.file_name().map(|n| n.to_string_lossy() != *want).unwrap_or(true)
+            });
+        }
+        for candidate in candidates {
             // The shipped Faithful subset is embedded in the binary
             // (see common::faithful); don't also treat it as a user pack.
             if candidate.file_name().map(|n| n == "default-faithful32").unwrap_or(false) {
@@ -270,6 +277,17 @@ struct RemotePlayer {
     sneaking: bool,
 }
 
+#[derive(Clone)]
+struct RemoteMob {
+    kind: minecraft_common::entity::MobKind,
+    skin: Skin,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+    health: f32,
+    walk_phase: f32,
+}
+
 struct RemoteVisual {
     mesh: DynamicMesh,
     bind_group: wgpu::BindGroup,
@@ -292,6 +310,12 @@ enum UiScreen {
     Realms,
     Advancements,
     Statistics,
+    SkinCustomization,
+    ChatSettings,
+    ResourcePacks,
+    Accessibility,
+    Telemetry,
+    Friends,
     Game,
 }
 
@@ -381,6 +405,16 @@ struct Game {
     key_chat: KeyCode,
     key_debug: KeyCode,
     capturing_key: Option<u8>,
+    world_search: String,
+    chat_visibility: u8,
+    fov_effects: bool,
+    screen_shake: bool,
+    narrator_on: bool,
+    access_from_title: bool,
+    selected_pack_name: Option<String>,
+    xp_level: u8,
+    xp_progress: f32,
+    last_attack_at: Option<Instant>,
 
     // Session state.
     net: Option<NetConn>,
@@ -394,6 +428,10 @@ struct Game {
     inventory: Inventory,
     player_id: u32,
     remote: HashMap<u32, RemotePlayer>,
+    remote_mobs: HashMap<u32, RemoteMob>,
+    prev_mouse_left: bool,
+    target_mob: Option<u32>,
+    craft_selected: Option<u16>,
     chat: Vec<(String, String)>,
     time_of_day: u32,
     seq: u32,
@@ -525,6 +563,7 @@ struct App {
     game: Game,
     chunk_meshes: HashMap<(i32, i32), GpuMesh>,
     remote_visuals: HashMap<u32, RemoteVisual>,
+    mob_visuals: HashMap<u32, RemoteVisual>,
     menu_world: Option<World>,
     menu_dirty: HashSet<(i32, i32)>,
     menu_gen_queue: Vec<(i32, i32)>,
@@ -602,6 +641,16 @@ impl App {
             key_chat: KeyCode::KeyT,
             key_debug: KeyCode::F3,
             capturing_key: None,
+            world_search: String::new(),
+            chat_visibility: 0,
+            fov_effects: true,
+            screen_shake: true,
+            narrator_on: false,
+            access_from_title: false,
+            selected_pack_name: std::fs::read_to_string("selected_pack.txt").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            xp_level: 0,
+            xp_progress: 0.0,
+            last_attack_at: None,
             net: None,
             world: None,
             body: Body::new(Vec3::new(0.5, 80.0, 0.5)),
@@ -613,6 +662,10 @@ impl App {
             inventory: Inventory::empty(),
             player_id: 0,
             remote: HashMap::new(),
+            remote_mobs: HashMap::new(),
+            prev_mouse_left: false,
+            target_mob: None,
+            craft_selected: Some(1),
             chat: Vec::new(),
             time_of_day: 1000,
             seq: 0,
@@ -664,6 +717,12 @@ impl App {
                 Ok("credits") => game.screen = UiScreen::Credits,
                 Ok("advancements") => game.screen = UiScreen::Advancements,
                 Ok("statistics") => game.screen = UiScreen::Statistics,
+                Ok("skin") => game.screen = UiScreen::SkinCustomization,
+                Ok("chatsettings") => game.screen = UiScreen::ChatSettings,
+                Ok("resourcepacks") => game.screen = UiScreen::ResourcePacks,
+                Ok("accessibility") => game.screen = UiScreen::Accessibility,
+                Ok("telemetry") => game.screen = UiScreen::Telemetry,
+                Ok("friends") => game.screen = UiScreen::Friends,
                 Ok("pause") => game.shot_flags |= 1,
                 Ok("inventory") => game.shot_flags |= 2,
                 Ok("death") => game.shot_flags |= 4,
@@ -679,6 +738,7 @@ impl App {
             game,
             chunk_meshes: HashMap::new(),
             remote_visuals: HashMap::new(),
+            mob_visuals: HashMap::new(),
             menu_world: None,
             menu_dirty: HashSet::new(),
             menu_gen_queue: Vec::new(),
@@ -1004,6 +1064,51 @@ impl App {
                     r.gamemode = gamemode;
                 }
             }
+            ServerMessage::EntitySpawn {
+                entity_id,
+                kind,
+                pos,
+                yaw,
+            } => {
+                if let Some(k) = minecraft_common::entity::MobKind::from_id(kind) {
+                    self.game.remote_mobs.insert(
+                        entity_id,
+                        RemoteMob {
+                            kind: k,
+                            skin: render::mob_skin(k),
+                            pos,
+                            yaw,
+                            pitch: 0.0,
+                            health: k.health(),
+                            walk_phase: 0.0,
+                        },
+                    );
+                }
+            }
+            ServerMessage::EntityMove {
+                entity_id,
+                pos,
+                yaw,
+                pitch,
+                health,
+                ..
+            } => {
+                if let Some(m) = self.game.remote_mobs.get_mut(&entity_id) {
+                    let travelled = m.pos.distance(pos);
+                    m.walk_phase += travelled * 3.0;
+                    m.pos = pos;
+                    m.yaw = yaw;
+                    m.pitch = pitch;
+                    m.health = health;
+                }
+            }
+            ServerMessage::EntityDespawn { entity_id } => {
+                self.game.remote_mobs.remove(&entity_id);
+                self.mob_visuals.remove(&entity_id);
+                if self.game.target_mob == Some(entity_id) {
+                    self.game.target_mob = None;
+                }
+            }
             ServerMessage::Chat { sender, text } => self.game.push_chat(&sender, &text),
             ServerMessage::System { text } => self.game.push_chat("Server", &text),
             ServerMessage::Correction { pos, vel, yaw, pitch } => {
@@ -1012,12 +1117,19 @@ impl App {
                 self.game.body.yaw = yaw;
                 self.game.body.pitch = pitch;
             }
-            ServerMessage::PlayerVitals { health, hunger } => {
+            ServerMessage::PlayerVitals {
+                health,
+                hunger,
+                xp_level,
+                xp_progress,
+            } => {
                 if health <= 0.0 && self.game.health > 0.0 {
                     self.game.stat_deaths += 1;
                 }
                 self.game.health = health;
                 self.game.hunger = hunger;
+                self.game.xp_level = xp_level;
+                self.game.xp_progress = xp_progress;
             }
             ServerMessage::InventorySync { inventory } => {
                 self.game.inventory = inventory;
@@ -1158,8 +1270,10 @@ impl App {
             }
         }
 
-        // Block targeting + mining.
-        self.update_targeting(dt);
+        // Block targeting + mining (attack uses the click edge).
+        let just_pressed = self.game.mouse_left && !self.game.prev_mouse_left;
+        self.game.prev_mouse_left = self.game.mouse_left;
+        self.update_targeting(dt, just_pressed);
 
         // Held right-click repeats placement.
         self.game.place_cooldown -= dt;
@@ -1170,7 +1284,7 @@ impl App {
         self.game.swing = (self.game.swing - dt * 5.0).max(0.0);
     }
 
-    fn update_targeting(&mut self, dt: f32) {
+    fn update_targeting(&mut self, dt: f32, just_pressed: bool) {
         let g = &mut self.game;
         let Some(world) = &g.world else { return };
         let eye = g.body.eye();
@@ -1180,6 +1294,24 @@ impl App {
             world.get_block(BlockPos::new(x, y, z))
         });
         g.target_hit = hit;
+
+        // A mob under the crosshair (closer than the block hit)
+        // takes the click as an attack instead of mining.
+        let mob_hit = mob_in_crosshair(g);
+        g.target_mob = mob_hit.map(|(id, _)| id);
+        if just_pressed {
+            if let Some((mid, mdist)) = mob_hit {
+                let block_dist = hit.map(|h| h.distance).unwrap_or(f32::MAX);
+                if mdist < block_dist {
+                    if let Some(net) = &g.net {
+                        net.send(&ClientMessage::AttackEntity { entity_id: mid });
+                    }
+                    g.last_attack_at = Some(Instant::now());
+                    g.swing = 1.0;
+                    return;
+                }
+            }
+        }
 
         if !g.mouse_left || g.gamemode == GameMode::Spectator {
             g.mining = None;
@@ -1460,6 +1592,29 @@ fn rebuild_chunk_meshes_from(
             }
         }
     }
+}
+
+/// Nearest mob intersecting the view ray (returns id + distance).
+fn mob_in_crosshair(game: &Game) -> Option<(u32, f32)> {
+    let eye = game.body.eye();
+    let dir = physics::look_dir(game.body.yaw, game.body.pitch);
+    let reach = anticheat::max_reach(game.gamemode);
+    let mut best: Option<(u32, f32)> = None;
+    for (id, m) in &game.remote_mobs {
+        let centre = m.pos + Vec3::new(0.0, m.kind.height() / 2.0, 0.0);
+        let rel = centre - eye;
+        let t = rel.dot(dir);
+        if t < 0.0 || t > reach + 1.0 {
+            continue;
+        }
+        let closest = eye + dir * t;
+        if closest.distance(centre) <= 0.75 + m.kind.half_width() {
+            if best.map(|(_, bt)| t < bt).unwrap_or(true) {
+                best = Some((*id, t));
+            }
+        }
+    }
+    best
 }
 
 fn build_chunk(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: bool) -> Option<ChunkMeshData> {
@@ -1894,6 +2049,9 @@ fn text_shadow_tl(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f3
 fn vanilla_button(ui: &mut egui::Ui, width: f32, text: &str, enabled: bool) -> bool {
     let height = 36.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if std::env::var("MC_DEBUG_UI").is_ok() {
+        eprintln!("[ui] button {text:?} rect={rect:?} clip={:?} visible={}", ui.clip_rect(), ui.is_rect_visible(rect));
+    }
     if !ui.is_rect_visible(rect) {
         return false;
     }
@@ -1934,8 +2092,8 @@ fn vanilla_button(ui: &mut egui::Ui, width: f32, text: &str, enabled: bool) -> b
 
 
 /// Vanilla options slider: gray track, blocky knob, centered label.
-fn vanilla_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(460.0, 24.0), egui::Sense::click_and_drag());
+fn vanilla_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, label: &str, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         return false;
     }
@@ -2013,6 +2171,40 @@ fn vanilla_button_small(ui: &mut egui::Ui, width: f32, text: &str, enabled: bool
     text_shadow_center(&painter, rect.center(), text, 10.0, color);
     enabled && resp.clicked()
 }
+
+/// Small square stone icon button (title-screen icon row).
+fn vanilla_icon_button(ui: &mut egui::Ui, rows: &[&str], palette: &[(char, egui::Color32)]) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let painter = ui.painter();
+    let fill = if resp.hovered() {
+        egui::Color32::from_rgb(116, 134, 116)
+    } else {
+        egui::Color32::from_rgb(106, 106, 106)
+    };
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(2.0, egui::Color32::BLACK),
+        egui::StrokeKind::Inside,
+    );
+    let row_w = rows.first().map(|r| r.chars().count()).unwrap_or(0) as f32;
+    let px = 24.0 / row_w.max(1.0);
+    let origin = rect.left_top()
+        + egui::vec2(
+            (rect.width() - row_w * px) / 2.0,
+            (rect.height() - rows.len() as f32 * px) / 2.0,
+        );
+    draw_sprite(&painter, origin, px, rows, palette);
+    resp.clicked()
+}
+
+const ICON_FRIENDS: &[&str] = &[".XX.XX.", "XXXXXXX", "XXXXXXX", ".XXXXX.", "XX.X.XX", "XXXXXXX", "......."];
+const ICON_GLOBE: &[&str] = &["..XXX..", ".X...X.", "X..X..X", "X.X.X.X", "X..X..X", ".X...X.", "..XXX.."];
+const ICON_ACCESS: &[&str] = &["...X...", "...X...", "..XXX..", ".XXXXX.", "...X...", "..X.X..", ".X...X."];
 
 /// Draw a tiny pixel sprite from string rows; '.' is transparent.
 fn draw_sprite(
@@ -2124,6 +2316,38 @@ fn save_servers(servers: &[ServerEntry]) {
         text.push_str(&format!("{}|{}\n", s.name, s.address));
     }
     let _ = std::fs::write("servers.txt", text);
+}
+
+/// Format a world's folder mtime like vanilla: `12/22/25, 9:46 AM`.
+fn format_mtime(path: &PathBuf) -> String {
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let Ok(modified) = meta.modified() else { return String::new() };
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hour24 = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let (hour12, ampm) = match hour24 {
+        0 => (12, "AM"),
+        1..=11 => (hour24, "AM"),
+        12 => (12, "PM"),
+        h => (h - 12, "PM"),
+    };
+    format!("{m}/{d}/{:02}, {hour12}:{minute:02} {ampm}", year % 100)
 }
 
 /// Worlds found under ./worlds (directories containing world.dat,
@@ -2268,7 +2492,7 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
     ));
     text_rotated_shadow_center(
         &splash_painter,
-        egui::pos2(screen.center().x + 225.0, logo_y + 46.0 + bob),
+        egui::pos2(screen.center().x + 255.0, logo_y + 52.0 + bob),
         splash,
         15.0,
         egui::Color32::YELLOW,
@@ -2278,8 +2502,15 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
         &painter,
         egui::pos2(screen.center().x, logo_y),
         "MINECRAFT",
-        52.0,
+        56.0,
         egui::Color32::WHITE,
+    );
+    text_shadow_center(
+        &painter,
+        egui::pos2(screen.center().x, logo_y + 40.0),
+        "RUST EDITION",
+        17.0,
+        egui::Color32::from_gray(230),
     );
 
     egui::Area::new(egui::Id::new("title_buttons"))
@@ -2298,6 +2529,22 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
                 game.screen = UiScreen::Realms;
             }
             ui.horizontal(|ui| {
+                // Center the 132px icon row in the 400px column manually:
+                // horizontal_centered grows this Area without bound.
+                ui.allocate_exact_size(egui::vec2(134.0, 40.0), egui::Sense::hover());
+                let white = [( 'X', egui::Color32::WHITE)];
+                if vanilla_icon_button(ui, ICON_FRIENDS, &white) {
+                    game.screen = UiScreen::Friends;
+                }
+                if vanilla_icon_button(ui, ICON_GLOBE, &white) {
+                    game.screen = UiScreen::Language;
+                }
+                if vanilla_icon_button(ui, ICON_ACCESS, &white) {
+                    game.access_from_title = true;
+                    game.screen = UiScreen::Accessibility;
+                }
+            });
+            ui.horizontal(|ui| {
                 if vanilla_button(ui, 197.0, "Options...", true) {
                     game.options_from_pause = false;
                     game.screen = UiScreen::Options;
@@ -2312,6 +2559,15 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
         .anchor(egui::Align2::LEFT_BOTTOM, [10.0, -10.0])
         .show(ctx, |ui| {
             ui.label(
+                egui::RichText::new(format!("Rust Edition {}", game.version.label()))
+                    .font(pixel_font(10.0))
+                    .color(egui::Color32::WHITE),
+            );
+        });
+    egui::Area::new(egui::Id::new("title_corner_br"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
+        .show(ctx, |ui| {
+            ui.label(
                 egui::RichText::new("Not affiliated with Mojang or Microsoft")
                     .font(pixel_font(10.0))
                     .color(egui::Color32::WHITE),
@@ -2320,15 +2576,6 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
                 egui::RichText::new("Textures: Faithful 32x (faithfulpack.net)")
                     .font(pixel_font(10.0))
                     .color(egui::Color32::from_gray(190)),
-            );
-        });
-    egui::Area::new(egui::Id::new("title_corner_br"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
-        .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(format!("Rust Edition {}", game.version.label()))
-                    .font(pixel_font(10.0))
-                    .color(egui::Color32::WHITE),
             );
         });
 }
@@ -2357,7 +2604,8 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.group(|ui| {
                 ui.set_width(600.0);
-                ui.set_max_height(300.0);
+                ui.set_max_height(330.0);
+                vanilla_field(ui, &mut game.world_search, 580.0, "Search worlds...");
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     ui.set_width(580.0);
                     if worlds.is_empty() {
@@ -2370,7 +2618,15 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
                             );
                         });
                     }
-                    for (i, w) in worlds.iter().enumerate() {
+                    let query = game.world_search.to_lowercase();
+                    let filtered: Vec<(usize, WorldEntry)> = worlds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, w)| query.is_empty() || w.name.to_lowercase().contains(&query))
+                        .map(|(i, w)| (i, w.clone()))
+                        .collect();
+                    for (i, w) in filtered.iter() {
+                        let i = *i;
                         let selected = game.selected_world == Some(i);
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(580.0, 44.0),
@@ -2389,24 +2645,81 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
                             [rect.left_bottom(), rect.right_bottom()],
                             egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
                         );
+                        // Miniature terrain thumbnail (sky / grass / dirt bands).
+                        let thumb = egui::Rect::from_min_size(
+                            rect.left_top() + egui::vec2(6.0, 4.0),
+                            egui::vec2(36.0, 36.0),
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(thumb.min, egui::vec2(36.0, 14.0)),
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_rgb(120, 167, 255),
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(thumb.min + egui::vec2(0.0, 14.0), egui::vec2(36.0, 8.0)),
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_rgb(95, 168, 67),
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(thumb.min + egui::vec2(0.0, 22.0), egui::vec2(36.0, 14.0)),
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_rgb(121, 85, 54),
+                        );
+                        for dot in 0..10u32 {
+                            let dx = ((w.seed as u32).wrapping_mul(31 + dot * 17) % 30) as f32 + 3.0;
+                            let dy = ((w.seed as u32).wrapping_mul(13 + dot * 7) % 28) as f32 + 3.0;
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    thumb.min + egui::vec2(dx, dy),
+                                    egui::vec2(3.0, 3.0),
+                                ),
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_black_alpha(70),
+                            );
+                        }
+                        painter.rect_stroke(
+                            thumb,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(1.0, egui::Color32::BLACK),
+                            egui::StrokeKind::Inside,
+                        );
+                        let text_x = rect.left() + 50.0;
                         text_shadow_tl(
                             &painter,
-                            rect.left_top() + egui::vec2(8.0, 4.0),
+                            egui::pos2(text_x, rect.top() + 2.0),
                             &w.name,
-                            13.0,
+                            12.0,
                             egui::Color32::WHITE,
                         );
-                        let sub = format!(
-                            "Seed: {} · {} · {}{}",
-                            w.seed,
-                            w.version.display(),
-                            w.gamemode.label(),
-                            if w.hardcore { " · Hardcore" } else { "" }
+                        let date_line = format!("{} ({})", w.name, format_mtime(&w.path));
+                        text_shadow_tl(
+                            &painter,
+                            egui::pos2(text_x, rect.top() + 17.0),
+                            &date_line,
+                            10.0,
+                            egui::Color32::from_gray(175),
+                        );
+                        let (mode_text, mode_color) = if w.hardcore {
+                            ("Hardcore Mode".to_string(), egui::Color32::from_rgb(255, 85, 85))
+                        } else {
+                            (format!("{} Mode", w.gamemode.label()), egui::Color32::from_gray(175))
+                        };
+                        let mode_font = pixel_font(10.0);
+                        let mode_w = painter
+                            .layout_no_wrap(mode_text.clone(), mode_font.clone(), mode_color)
+                            .size()
+                            .x;
+                        text_shadow_tl(
+                            &painter,
+                            egui::pos2(text_x, rect.top() + 30.0),
+                            &mode_text,
+                            10.0,
+                            mode_color,
                         );
                         text_shadow_tl(
                             &painter,
-                            rect.left_top() + egui::vec2(8.0, 24.0),
-                            &sub,
+                            egui::pos2(text_x + mode_w, rect.top() + 30.0),
+                            &format!(", Seed: {}, Version: {}", w.seed, w.version.label()),
                             10.0,
                             egui::Color32::from_gray(175),
                         );
@@ -2423,22 +2736,26 @@ fn ui_worlds(game: &mut Game, ctx: &egui::Context) {
         });
 
     egui::Area::new(egui::Id::new("world_buttons"))
-        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -84.0])
         .show(ctx, |ui| {
-            ui.set_width(640.0);
+            ui.set_width(616.0);
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             ui.horizontal(|ui| {
-                if vanilla_button_small(ui, 230.0, "Play Selected World", game.selected_world.is_some()) {
+                if vanilla_button_small(ui, 300.0, "Play Selected World", game.selected_world.is_some()) {
                     play_clicked = true;
                 }
-                if vanilla_button_small(ui, 200.0, "Create New World", true) {
+                if vanilla_button_small(ui, 300.0, "Create New World", true) {
                     create_clicked = true;
                 }
-                let delete_label = if game.confirm_delete_world { "Confirm Delete" } else { "Delete" };
-                if vanilla_button_small(ui, 95.0, delete_label, game.selected_world.is_some()) {
+            });
+            ui.horizontal(|ui| {
+                vanilla_button_small(ui, 145.0, "Edit", false);
+                let delete_label = if game.confirm_delete_world { "Confirm?" } else { "Delete" };
+                if vanilla_button_small(ui, 150.0, delete_label, game.selected_world.is_some()) {
                     delete_clicked = true;
                 }
-                if vanilla_button_small(ui, 95.0, "Cancel", true) {
+                vanilla_button_small(ui, 145.0, "Re-Create", false);
+                if vanilla_button_small(ui, 145.0, "Back", true) {
                     cancel_clicked = true;
                 }
             });
@@ -2803,68 +3120,63 @@ fn ui_add_server(game: &mut Game, ctx: &egui::Context) {
 }
 
 fn ui_options(game: &mut Game, ctx: &egui::Context) {
-    screen_heading(ctx, "Options...");
+    screen_heading(ctx, "Options");
     let mut done_clicked = false;
     egui::Area::new(egui::Id::new("options_panel"))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
         .show(ctx, |ui| {
             ui.group(|ui| {
-                ui.set_width(520.0);
+                ui.set_width(540.0);
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                let mut fov = game.fov_deg;
-                let fov_label = format!("FOV: {fov:.0}");
-                if vanilla_slider(ui, &mut fov, 60.0, 110.0, &fov_label) {
-                    game.fov_deg = fov;
-                }
-                let mut pct = (game.sensitivity / 0.00004) as f32;
-                let pct_label = format!("Mouse Sensitivity: {pct:.0}%");
-                if vanilla_slider(ui, &mut pct, 20.0, 250.0, &pct_label) {
-                    game.sensitivity = pct * 0.00004;
-                }
-                let mut rd = game.render_distance as f32;
-                let rd_label = format!("Render Distance: {} chunks", rd.round() as i32);
-                if vanilla_slider(ui, &mut rd, 2.0, 10.0, &rd_label) {
-                    game.render_distance = rd.round() as i32;
-                }
                 ui.horizontal(|ui| {
-                    if vanilla_button_small(ui, 252.0, "Video Settings...", true) {
-                        game.screen = UiScreen::Video;
+                    let mut fov = game.fov_deg;
+                    let fov_label = format!("FOV: {fov:.0}");
+                    if vanilla_slider(ui, &mut fov, 60.0, 110.0, &fov_label, 300.0) {
+                        game.fov_deg = fov;
+                    }
+                    vanilla_button_small(ui, 252.0, "Online...", false);
+                });
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Skin Customization...", true) {
+                        game.screen = UiScreen::SkinCustomization;
                     }
                     if vanilla_button_small(ui, 252.0, "Music & Sounds...", true) {
                         game.screen = UiScreen::Sounds;
                     }
                 });
                 ui.horizontal(|ui| {
-                    if vanilla_button_small(ui, 252.0, "Language...", true) {
-                        game.screen = UiScreen::Language;
+                    if vanilla_button_small(ui, 252.0, "Video Settings...", true) {
+                        game.screen = UiScreen::Video;
                     }
                     if vanilla_button_small(ui, 252.0, "Controls...", true) {
                         game.screen = UiScreen::Controls;
                     }
                 });
-                if vanilla_button_small(ui, 252.0, "Credits", true) {
-                    game.screen = UiScreen::Credits;
-                }
-                let dbg = if game.debug { "Debug Overlay (F3): ON" } else { "Debug Overlay (F3): OFF" };
-                if vanilla_button_small(ui, 320.0, dbg, true) {
-                    game.debug = !game.debug;
-                }
-                field_label(ui, "Skin File (PNG)");
-                vanilla_field(ui, &mut game.skin_text, 470.0, "Leave empty for the default skin");
-                field_label(ui, "Username");
-                vanilla_field(ui, &mut game.username, 470.0, "Player");
-                ui.label(
-                    egui::RichText::new(format!("Resource pack: {}", game.pack_name))
-                        .font(pixel_font(11.0))
-                        .color(egui::Color32::from_gray(190)),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Drop a pack (e.g. Faithful 32x .zip) into ./resourcepacks/ to override the built-in Faithful 32x.",
-                    )
-                    .font(pixel_font(11.0))
-                    .color(egui::Color32::from_gray(160)),
-                );
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Language...", true) {
+                        game.screen = UiScreen::Language;
+                    }
+                    if vanilla_button_small(ui, 252.0, "Chat Settings...", true) {
+                        game.screen = UiScreen::ChatSettings;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Resource Packs...", true) {
+                        game.screen = UiScreen::ResourcePacks;
+                    }
+                    if vanilla_button_small(ui, 252.0, "Accessibility Settings...", true) {
+                        game.access_from_title = false;
+                        game.screen = UiScreen::Accessibility;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Telemetry Data...", true) {
+                        game.screen = UiScreen::Telemetry;
+                    }
+                    if vanilla_button_small(ui, 252.0, "Credits & Attribution...", true) {
+                        game.screen = UiScreen::Credits;
+                    }
+                });
             });
         });
     egui::Area::new(egui::Id::new("options_done"))
@@ -2884,12 +3196,8 @@ fn ui_options(game: &mut Game, ctx: &egui::Context) {
     }
 }
 
-// ------------------------------------------------------------------ //
-// Additional vanilla screens: Realms, Video, Sounds, Language,
-// Controls, Credits, Advancements, Statistics.
 
 fn settings_back_button(game: &mut Game, ctx: &egui::Context) -> bool {
-    // Returns true when Done was clicked; caller decides navigation.
     let mut clicked = false;
     egui::Area::new(egui::Id::new("settings_done"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
@@ -2943,7 +3251,7 @@ fn ui_video(game: &mut Game, ctx: &egui::Context) {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let mut rd = game.render_distance as f32;
                 let rd_label = format!("Render Distance: {} chunks", rd.round() as i32);
-                if vanilla_slider(ui, &mut rd, 2.0, 10.0, &rd_label) {
+                if vanilla_slider(ui, &mut rd, 2.0, 10.0, &rd_label, 460.0) {
                     game.render_distance = rd.round() as i32;
                 }
                 ui.horizontal(|ui| {
@@ -3032,7 +3340,7 @@ fn ui_sounds(game: &mut Game, ctx: &egui::Context) {
                     for (i, cat) in categories.iter().enumerate() {
                         let v = game.sound_volumes[i];
                         let label = format!("{cat}: {:.0}%", v * 100.0);
-                        vanilla_slider(ui, &mut game.sound_volumes[i], 0.0, 1.0, &label);
+                        vanilla_slider(ui, &mut game.sound_volumes[i], 0.0, 1.0, &label, 460.0);
                     }
                 });
             });
@@ -3150,7 +3458,12 @@ fn ui_controls(game: &mut Game, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.group(|ui| {
                 ui.set_width(520.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                let mut pct = (game.sensitivity / 0.00004) as f32;
+                let pct_label = format!("Mouse Sensitivity: {pct:.0}%");
+                if vanilla_slider(ui, &mut pct, 20.0, 250.0, &pct_label, 460.0) {
+                    game.sensitivity = pct * 0.00004;
+                }
+                egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
                     ui.set_width(500.0);
                     for (id, label, code) in &rows {
                         ui.horizontal(|ui| {
@@ -3338,6 +3651,222 @@ fn ui_statistics(game: &mut Game, ctx: &egui::Context) {
     }
 }
 
+// ------------------------------------------------------------------ //
+// More vanilla option screens: Skin Customization, Chat Settings,
+// Resource Packs, Accessibility, Telemetry, Friends.
+
+fn ui_skin_customization(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Skin Customization");
+    egui::Area::new(egui::Id::new("skin_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                field_label(ui, "Skin File (PNG)");
+                vanilla_field(ui, &mut game.skin_text, 470.0, "Leave empty for the default skin");
+                ui.label(
+                    egui::RichText::new("Classic 64x32 and modern 64x64 skins both work.")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(175)),
+                );
+                field_label(ui, "Username");
+                vanilla_field(ui, &mut game.username, 470.0, "Player");
+                ui.label(
+                    egui::RichText::new("Your skin is sent to the server and shown to other players.\nIn offline mode it is cosmetic only.")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(160)),
+                );
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_chat_settings(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Chat Settings");
+    egui::Area::new(egui::Id::new("chat_settings_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                let label = ["Chat: Shown", "Chat: Commands Only", "Chat: Hidden"][game.chat_visibility as usize % 3];
+                if vanilla_button_small(ui, 320.0, label, true) {
+                    game.chat_visibility = (game.chat_visibility + 1) % 3;
+                }
+                ui.label(
+                    egui::RichText::new("\"Commands Only\" shows only server messages, \"Hidden\" hides chat entirely.")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(175)),
+                );
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_resource_packs(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Resource Packs");
+    let mut chosen: Option<String> = None;
+    egui::Area::new(egui::Id::new("packs_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(560.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.set_width(540.0);
+                    // Built-in default entry.
+                    let builtin = "Faithful 32x (built-in)";
+                    let selected = game.selected_pack_name.is_none();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(540.0, 36.0), egui::Sense::click());
+                    let painter = ui.painter();
+                    if selected {
+                        painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
+                    }
+                    text_shadow_tl(&painter, rect.left_top() + egui::vec2(8.0, 10.0), &format!("{}  {}", builtin, if selected { "<- selected" } else { "" }), 12.0, egui::Color32::WHITE);
+                    if resp.clicked() {
+                        chosen = Some(String::new());
+                    }
+                    for dir in [PathBuf::from("resourcepacks")] {
+                        for cand in discover_packs(&dir) {
+                            if cand.file_name().map(|n| n == "default-faithful32").unwrap_or(false) {
+                                continue;
+                            }
+                            let name = cand.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "?".into());
+                            let is_sel = game.selected_pack_name.as_deref() == Some(name.as_str());
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(540.0, 36.0), egui::Sense::click());
+                            let painter = ui.painter();
+                            if is_sel {
+                                painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
+                            }
+                            painter.line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+                            text_shadow_tl(&painter, rect.left_top() + egui::vec2(8.0, 10.0), &format!("{}  {}", name, if is_sel { "<- selected" } else { "" }), 12.0, egui::Color32::WHITE);
+                            if resp.clicked() {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Selection applies on restart. Drop packs into ./resourcepacks/.")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(175)),
+                );
+            });
+        });
+    if let Some(name) = chosen {
+        if name.is_empty() {
+            game.selected_pack_name = None;
+            let _ = std::fs::remove_file("selected_pack.txt");
+        } else {
+            game.selected_pack_name = Some(name.clone());
+            let _ = std::fs::write("selected_pack.txt", &name);
+        }
+    }
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_accessibility(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Accessibility Settings");
+    let mut done_clicked = false;
+    egui::Area::new(egui::Id::new("accessibility_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let n = if game.narrator_on { "Narrator: ON" } else { "Narrator: OFF" };
+                if vanilla_button_small(ui, 320.0, n, true) {
+                    game.narrator_on = !game.narrator_on;
+                }
+                let f = if game.fov_effects { "FOV Effects: ON" } else { "FOV Effects: OFF" };
+                if vanilla_button_small(ui, 320.0, f, true) {
+                    game.fov_effects = !game.fov_effects;
+                }
+                let s = if game.screen_shake { "Screen Shake: ON" } else { "Screen Shake: OFF" };
+                if vanilla_button_small(ui, 320.0, s, true) {
+                    game.screen_shake = !game.screen_shake;
+                }
+                ui.label(
+                    egui::RichText::new("Narrator is not available in this build.")
+                        .font(pixel_font(11.0))
+                        .color(egui::Color32::from_gray(175)),
+                );
+            });
+        });
+    egui::Area::new(egui::Id::new("accessibility_done"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            if vanilla_button(ui, 260.0, "Done", true) {
+                done_clicked = true;
+            }
+        });
+    if done_clicked {
+        if game.access_from_title {
+            game.access_from_title = false;
+            game.screen = UiScreen::Title;
+        } else {
+            game.screen = UiScreen::Options;
+        }
+    }
+}
+
+fn ui_telemetry(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Telemetry Data");
+    egui::Area::new(egui::Id::new("telemetry_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("No telemetry is collected.").font(pixel_font(13.0)).color(egui::Color32::WHITE));
+                    ui.label(
+                        egui::RichText::new("This build sends no data anywhere.")
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::from_gray(180)),
+                    );
+                });
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_friends(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Friends");
+    let mut done_clicked = false;
+    egui::Area::new(egui::Id::new("friends_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Friends are not available in offline mode.").font(pixel_font(13.0)).color(egui::Color32::WHITE));
+                    ui.label(
+                        egui::RichText::new("Your friends list needs a Microsoft account sign-in.")
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::from_gray(180)),
+                    );
+                });
+            });
+        });
+    egui::Area::new(egui::Id::new("friends_done"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            if vanilla_button(ui, 260.0, "Done", true) {
+                done_clicked = true;
+            }
+        });
+    if done_clicked {
+        game.screen = UiScreen::Title;
+    }
+}
+
 fn ui(game: &mut Game, ctx: &egui::Context) {
     if !game.connected {
         if game.connecting {
@@ -3372,6 +3901,12 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             UiScreen::Realms => ui_realms(game, ctx),
             UiScreen::Advancements => ui_advancements(game, ctx),
             UiScreen::Statistics => ui_statistics(game, ctx),
+            UiScreen::SkinCustomization => ui_skin_customization(game, ctx),
+            UiScreen::ChatSettings => ui_chat_settings(game, ctx),
+            UiScreen::ResourcePacks => ui_resource_packs(game, ctx),
+            UiScreen::Accessibility => ui_accessibility(game, ctx),
+            UiScreen::Telemetry => ui_telemetry(game, ctx),
+            UiScreen::Friends => ui_friends(game, ctx),
             UiScreen::Game => {}
         }
         return;
@@ -3413,6 +3948,23 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             painter.line_segment(
                 [c - egui::vec2(0.0, len), c + egui::vec2(0.0, len)],
                 egui::Stroke::new(1.5, col),
+            );
+        }
+        // Attack indicator: sword appears when the cooldown is ready.
+        let attack_ready = game
+            .last_attack_at
+            .map(|t| t.elapsed() >= Duration::from_millis(250))
+            .unwrap_or(true);
+        if game.version.has_attack_cooldown() && attack_ready {
+            draw_sprite(
+                &painter,
+                centre + egui::vec2(-7.0, 14.0),
+                1.8,
+                &["......BB", ".....BB.", "....B...", "...B....", "..B.....", ".G......", "GG......"],
+                &[
+                    ('B', egui::Color32::from_rgb(125, 232, 232)),
+                    ('G', egui::Color32::from_rgb(176, 141, 47)),
+                ],
             );
         }
     }
@@ -3491,6 +4043,12 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.group(|ui| {
                 for (sender, text) in game.chat.iter().rev().take(8).rev() {
+                    if game.chat_visibility == 2 {
+                        continue;
+                    }
+                    if game.chat_visibility == 1 && sender != "Server" {
+                        continue;
+                    }
                     ui.label(
                         egui::RichText::new(format!("<{sender}> {text}"))
                             .font(pixel_font(11.0))
@@ -3521,7 +4079,16 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
     egui::Area::new(egui::Id::new("hotbar"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -10.0])
         .show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
+                        let eye_in_water = game
+                .world
+                .as_ref()
+                .map(|w| {
+                    let e = game.body.eye();
+                    w.get_block(BlockPos::new(e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32))
+                        == block::WATER
+                })
+                .unwrap_or(false);
+ui.vertical_centered(|ui| {
                 // Selected-item name flash (vanilla shows it ~2s).
                 let (name_rect, _) = ui.allocate_exact_size(egui::vec2(448.0, 16.0), egui::Sense::hover());
                 let show_name = game
@@ -3576,6 +4143,40 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                             draw_sprite(&painter, origin, 2.2, DRUMSTICK_EMPTY, &drumstick_palette());
                         }
                     }
+                    if eye_in_water {
+                        for i in 0..10 {
+                            let c = vitals.right_top()
+                                + egui::vec2(-hunger_total + i as f32 * (icon_w + 2.0) + icon_w / 2.0, -6.0);
+                            painter.add(egui::Shape::circle_stroke(
+                                c,
+                                4.5,
+                                egui::Stroke::new(1.5, egui::Color32::from_rgb(63, 118, 228)),
+                            ));
+                        }
+                    }
+                }
+
+                if game.gamemode.takes_damage() {
+                    let (xp_rect, _) = ui.allocate_exact_size(egui::vec2(448.0, 14.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    if game.xp_level > 0 {
+                        text_shadow_center(
+                            &painter,
+                            egui::pos2(xp_rect.center().x, xp_rect.top() + 4.0),
+                            &game.xp_level.to_string(),
+                            11.0,
+                            egui::Color32::from_rgb(127, 211, 33));
+                    }
+                    let bar = egui::Rect::from_min_size(
+                        egui::pos2(xp_rect.left(), xp_rect.bottom() - 4.0),
+                        egui::vec2(448.0, 4.0),
+                    );
+                    painter.rect_filled(bar, egui::CornerRadius::ZERO, egui::Color32::from_black_alpha(140));
+                    let filled = egui::Rect::from_min_size(
+                        bar.min,
+                        egui::vec2(448.0 * game.xp_progress.clamp(0.0, 1.0), 4.0),
+                    );
+                    painter.rect_filled(filled, egui::CornerRadius::ZERO, egui::Color32::from_rgb(127, 211, 33));
                 }
 
                 // Hotbar slots.
@@ -3803,11 +4404,133 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                             }
                         });
                     }
+                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Mined blocks land in your inventory. Crafting arrives in a later milestone.")
+                        egui::RichText::new("Crafting")
+                            .font(pixel_font(12.0))
+                            .color(egui::Color32::BLACK),
+                    );
+                    let recipe = minecraft_common::crafting::by_id(game.craft_selected.unwrap_or(1))
+                        .copied()
+                        .unwrap_or(minecraft_common::crafting::RECIPES[0]);
+                    ui.horizontal(|ui| {
+                        // 3x3 pattern preview of the selected recipe.
+                        for row in 0..3 {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                                for col in 0..3 {
+                                    let ch = recipe
+                                        .pattern
+                                        .get(row)
+                                        .and_then(|r| r.chars().nth(col))
+                                        .unwrap_or(' ');
+                                    let item = recipe.symbols.iter().find(|(c, _)| *c == ch).map(|(_, id)| *id);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(26.0, 26.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                                    painter.rect_stroke(
+                                        rect,
+                                        egui::CornerRadius::ZERO,
+                                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if let Some(id) = item {
+                                        let c = render::block_color(id);
+                                        painter.rect_filled(
+                                            rect.shrink(4.0),
+                                            egui::CornerRadius::ZERO,
+                                            egui::Color32::from_rgb(c[0], c[1], c[2]),
+                                        );
+                                        if let Some(def) = block::def(id) {
+                                            resp.on_hover_text(def.display);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        ui.label(egui::RichText::new("->").font(pixel_font(16.0)).color(egui::Color32::BLACK));
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let oc = render::block_color(recipe.output_id);
+                        painter.rect_filled(
+                            rect.shrink(5.0),
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_rgb(oc[0], oc[1], oc[2]),
+                        );
+                        if recipe.output_count > 1 {
+                            let font = pixel_font(10.0);
+                            let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                            painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, recipe.output_count.to_string(), font.clone(), egui::Color32::BLACK);
+                            painter.text(pos, egui::Align2::RIGHT_BOTTOM, recipe.output_count.to_string(), font, egui::Color32::WHITE);
+                        }
+                        if let Some(def) = block::def(recipe.output_id) {
+                            resp.on_hover_text(def.display);
+                            ui.label(egui::RichText::new(def.display).font(pixel_font(11.0)).color(egui::Color32::BLACK));
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("Recipe book — click to craft (server-validated):")
                             .font(pixel_font(11.0))
                             .color(egui::Color32::from_gray(70)),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                        for recipe in minecraft_common::crafting::RECIPES {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(40.0, 40.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_rgb(139, 139, 139));
+                            painter.rect_stroke(
+                                rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let c = render::block_color(recipe.output_id);
+                            painter.rect_filled(
+                                rect.shrink(6.0),
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_rgb(c[0], c[1], c[2]),
+                            );
+                            if recipe.output_count > 1 {
+                                let font = pixel_font(10.0);
+                                let pos = rect.right_bottom() - egui::vec2(3.0, 2.0);
+                                painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::RIGHT_BOTTOM, recipe.output_count.to_string(), font.clone(), egui::Color32::BLACK);
+                                painter.text(pos, egui::Align2::RIGHT_BOTTOM, recipe.output_count.to_string(), font, egui::Color32::WHITE);
+                            }
+                            if let Some(def) = block::def(recipe.output_id) {
+                                let needs: Vec<String> = recipe
+                                    .inputs
+                                    .iter()
+                                    .map(|(id, n)| {
+                                        let nm = block::def(*id).map(|d| d.display).unwrap_or("?");
+                                        format!("{n} x {nm}")
+                                    })
+                                    .collect();
+                                resp.clone().on_hover_text(format!("{} x{}
+Needs: {}", def.display, recipe.output_count, needs.join(", ")));
+                            }
+                            if resp.clicked() {
+                                game.craft_selected = Some(recipe.id);
+                                game.last_slot_change = Some(Instant::now());
+                                if let Some(net) = &game.net {
+                                    net.send(&ClientMessage::Craft { recipe_id: recipe.id });
+                                }
+                            }
+                        }
+                    });
                 }
             });
     }
@@ -4190,7 +4913,7 @@ impl App {
             let a = self.menu_time * 0.035;
             menu_target + Vec3::new(a.sin() * 28.0, 11.0, a.cos() * 28.0)
         };
-        if self.game.connected && self.game.body.on_ground {
+        if self.game.connected && self.game.body.on_ground && self.game.screen_shake {
             let bob = self.game.bob_phase;
             let right_bob = physics::right_flat(self.game.body.yaw);
             eye += right_bob * (bob * 0.5).cos() * 0.028;
@@ -4208,7 +4931,7 @@ impl App {
             let sprinting = self.game.connected
                 && (self.game.keys.contains(&self.game.key_sprint) || self.game.sprint_lock)
                 && self.game.keys.contains(&self.game.key_forward);
-            let target_fov = if sprinting { self.game.fov_deg * 1.08 } else { self.game.fov_deg };
+            let target_fov = if sprinting && self.game.fov_effects { self.game.fov_deg * 1.08 } else { self.game.fov_deg };
             self.game.fov_current += (target_fov - self.game.fov_current) * (dt * 9.0).min(1.0);
         }
         let dir = if self.game.connected {
@@ -4372,8 +5095,23 @@ impl App {
                     if r.pos.distance(eye_v) > 160.0 {
                         continue;
                     }
-                    let (v, i) = render::build_player_mesh(&r.skin, r.pos, r.yaw, r.pitch, r.walk_phase, r.sneaking);
+                    let (v, i) = render::build_player_mesh(&r.skin, r.pos, r.yaw, r.pitch, r.walk_phase, r.sneaking, false);
                     remote_meshes.push((id, v, i));
+                }
+            }
+            // Mobs.
+            Self::ensure_mob_visuals_for(gpu, &self.game.remote_mobs, &mut self.mob_visuals);
+            let mut mob_meshes: Vec<(u32, Vec<Vertex>, Vec<u32>)> = Vec::new();
+            for (id, m) in self.game.remote_mobs.iter() {
+                if m.pos.distance(eye_v) > 160.0 {
+                    continue;
+                }
+                let (v, i) = render::build_mob_mesh(m.kind, &m.skin, m.pos, m.yaw, m.walk_phase);
+                mob_meshes.push((*id, v, i));
+            }
+            for (id, v, i) in &mob_meshes {
+                if let Some(vis) = self.mob_visuals.get_mut(id) {
+                    vis.mesh.upload(&gpu.device, &gpu.queue, v, i);
                 }
             }
             // Upload.
@@ -4416,6 +5154,16 @@ impl App {
                 pass.set_pipeline(&gpu.pipeline);
                 for (id, _, _) in &remote_meshes {
                     if let Some(vis) = self.remote_visuals.get(id) {
+                        if vis.mesh.index_count > 0 {
+                            pass.set_bind_group(0, &vis.bind_group, &[]);
+                            pass.set_vertex_buffer(0, vis.mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(vis.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..vis.mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for (id, _, _) in &mob_meshes {
+                    if let Some(vis) = self.mob_visuals.get(id) {
                         if vis.mesh.index_count > 0 {
                             pass.set_bind_group(0, &vis.bind_group, &[]);
                             pass.set_vertex_buffer(0, vis.mesh.vertex_buffer.slice(..));
@@ -4543,6 +5291,25 @@ impl App {
                 let _ = tx.send(r);
             });
             shot.result_rx = Some(rx);
+        }
+    }
+
+    fn ensure_mob_visuals_for(
+        gpu: &Gpu,
+        mobs: &HashMap<u32, RemoteMob>,
+        visuals: &mut HashMap<u32, RemoteVisual>,
+    ) {
+        let ids: Vec<u32> = mobs
+            .keys()
+            .copied()
+            .filter(|id| !visuals.contains_key(id))
+            .collect();
+        for id in ids {
+            if let Some(m) = mobs.get(&id) {
+                let bind = gpu.create_skin_bind(&m.skin);
+                let mesh = DynamicMesh::new(&gpu.device, "mob");
+                visuals.insert(id, RemoteVisual { mesh, bind_group: bind });
+            }
         }
     }
 

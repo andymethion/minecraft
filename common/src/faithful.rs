@@ -49,6 +49,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("deepslate", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/deepslate_top.png")),
     ("clay", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/clay.png")),
     ("calcite", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/calcite.png")),
+    ("wool", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/white_wool.png")),
 ];
 
 const GRASS_TOP: &[u8] = include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/grass_block_top.png");

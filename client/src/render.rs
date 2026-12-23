@@ -334,6 +334,7 @@ pub fn build_player_mesh(
     pitch: f32,
     walk_phase: f32,
     sneaking: bool,
+    arm_forward: bool,
 ) -> (Vec<Vertex>, Vec<u32>) {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
@@ -353,8 +354,8 @@ pub fn build_player_mesh(
     let parts: [(BodyPart, [f32; 3], [f32; 3], Option<([f32; 3], f32)>); 6] = [
         (BodyPart::Head, [-0.25, 1.5 - head_drop, -0.25 + head_fwd], [0.5, 0.3, 0.5], Some(([0.0, 1.5, 0.0], -pitch))),
         (BodyPart::Torso, [-0.25, 0.75 - head_drop * 0.5, -0.125 + head_fwd * 0.5], [0.5, 0.75, 0.25], None),
-        (BodyPart::RightArm, [0.25, 0.75, -0.125], [0.25, 0.75, 0.25], Some(([0.375, 1.5, 0.0], -sw))),
-        (BodyPart::LeftArm, [-0.5, 0.75, -0.125], [0.25, 0.75, 0.25], Some(([-0.375, 1.5, 0.0], sw))),
+        (BodyPart::RightArm, [0.25, 0.75, -0.125], [0.25, 0.75, 0.25], Some(([0.375, 1.5, 0.0], if arm_forward { -1.5 } else { -sw }))),
+        (BodyPart::LeftArm, [-0.5, 0.75, -0.125], [0.25, 0.75, 0.25], Some(([-0.375, 1.5, 0.0], if arm_forward { -1.5 } else { sw }))),
         (BodyPart::RightLeg, [0.0, 0.0, -0.125], [0.25, 0.75, 0.25], Some(([0.125, 0.75, 0.0], sw))),
         (BodyPart::LeftLeg, [-0.25, 0.0, -0.125], [0.25, 0.75, 0.25], Some(([-0.125, 0.75, 0.0], -sw))),
     ];
@@ -464,6 +465,19 @@ pub fn block_color(id: u16) -> [u8; 3] {
         block::CHISELED_PACKED_ICE => [140, 185, 230],
         block::PACKED_ICE_BRICKS => [135, 185, 232],
         block::SNOW_BRICKS => [238, 248, 248],
+        block::ITEM_STICK => [138, 106, 59],
+        block::ITEM_WOODEN_PICKAXE => [176, 160, 144],
+        block::ITEM_RAW_PORKCHOP => [240, 160, 168],
+        block::ITEM_COOKED_PORKCHOP => [168, 95, 63],
+        block::ITEM_RAW_BEEF => [176, 58, 58],
+        block::ITEM_COOKED_BEEF => [122, 59, 38],
+        block::ITEM_LEATHER => [165, 113, 61],
+        block::ITEM_FEATHER => [232, 232, 232],
+        block::ITEM_RAW_CHICKEN => [242, 196, 196],
+        block::ITEM_COOKED_CHICKEN => [201, 141, 90],
+        block::ITEM_RAW_MUTTON => [224, 138, 138],
+        block::ITEM_COOKED_MUTTON => [156, 90, 60],
+        block::ITEM_ROTTEN_FLESH => [107, 122, 74],
         _ => [255, 0, 255],
     }
 }
@@ -593,4 +607,192 @@ pub fn aabb_visible(planes: &[[f32; 4]; 6], min: Vec3, max: Vec3) -> bool {
         }
     }
     true
+}
+
+
+// ------------------------------------------------------------------ //
+// Mob models & textures (procedural, player-skin layout based)
+
+use minecraft_common::entity::MobKind;
+
+fn mob_rect(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, c: [u8; 4]) {
+    for yy in y..y + h {
+        for xx in x..x + w {
+            if xx < img.width() && yy < img.height() {
+                img.put_pixel(xx, yy, image::Rgba(c));
+            }
+        }
+    }
+}
+
+/// Procedural mob skin in the classic 64x32 player layout
+/// (64x64 for zombies, who use the humanoid model).
+pub fn mob_skin(kind: MobKind) -> Skin {
+    if kind == MobKind::Zombie {
+        let mut skin = Skin::default_skin();
+        // Recolor the default humanoid: green skin, dark clothes.
+        let img = image::RgbaImage::from_raw(skin.width, skin.height, skin.rgba.clone()).unwrap();
+        let mut out = image::RgbaImage::new(skin.width, skin.height);
+        for (x, y, px) in img.enumerate_pixels() {
+            let c = match px.0 {
+                [196, 143, 105, 255] => [96, 140, 80, 255],
+                [58, 38, 20, 255] => [40, 58, 28, 255],
+                [0, 169, 169, 255] => [32, 96, 96, 255],
+                [64, 64, 200, 255] => [42, 52, 92, 255],
+                other => other,
+            };
+            out.put_pixel(x, y, image::Rgba(c));
+        }
+        skin.rgba = out.into_raw();
+        return skin;
+    }
+    let (w, h) = (64u32, 32u32);
+    let mut img = image::RgbaImage::new(w, h);
+    let base: [u8; 4] = match kind {
+        MobKind::Pig => [240, 160, 168, 255],
+        MobKind::Cow => [138, 90, 59, 255],
+        MobKind::Sheep => [232, 232, 232, 255],
+        MobKind::Chicken => [242, 242, 242, 255],
+        MobKind::Zombie => [96, 140, 80, 255],
+    };
+    mob_rect(&mut img, 0, 0, w, h, base);
+    // Head front region is (8,8)-(16,16) in the classic layout.
+    let eye = |img: &mut image::RgbaImage, x: u32, y: u32| {
+        mob_rect(img, x, y, 2, 2, [255, 255, 255, 255]);
+        mob_rect(img, x, y, 1, 1, [16, 16, 16, 255]);
+    };
+    match kind {
+        MobKind::Pig => {
+            eye(&mut img, 10, 10);
+            eye(&mut img, 13, 10);
+            // Snout.
+            mob_rect(&mut img, 10, 13, 4, 3, [222, 122, 134, 255]);
+            mob_rect(&mut img, 11, 14, 1, 1, [150, 70, 80, 255]);
+            mob_rect(&mut img, 13, 14, 1, 1, [150, 70, 80, 255]);
+        }
+        MobKind::Cow => {
+            eye(&mut img, 10, 10);
+            eye(&mut img, 14, 10);
+            // Muzzle + nostrils + horns.
+            mob_rect(&mut img, 9, 13, 6, 3, [201, 161, 138, 255]);
+            mob_rect(&mut img, 10, 14, 1, 1, [90, 60, 44, 255]);
+            mob_rect(&mut img, 13, 14, 1, 1, [90, 60, 44, 255]);
+            mob_rect(&mut img, 6, 6, 3, 2, [226, 220, 200, 255]);
+            mob_rect(&mut img, 15, 6, 3, 2, [226, 220, 200, 255]);
+            // Cow patches on the body region.
+            mob_rect(&mut img, 20, 22, 6, 4, [226, 220, 214, 255]);
+            mob_rect(&mut img, 30, 26, 5, 3, [226, 220, 214, 255]);
+        }
+        MobKind::Sheep => {
+            // Gray face, woolly (this texture is tinted white by the
+            // body region noise below), dark eyes.
+            mob_rect(&mut img, 8, 8, 8, 8, [122, 122, 122, 255]);
+            eye(&mut img, 10, 11);
+            eye(&mut img, 13, 11);
+            for i in 0..60u32 {
+                let x = (i * 37 + 11) % 64;
+                let y = (i * 23 + 5) % 32;
+                mob_rect(&mut img, x, y, 2, 2, [204, 204, 204, 255]);
+            }
+        }
+        MobKind::Chicken => {
+            eye(&mut img, 10, 10);
+            eye(&mut img, 13, 10);
+            // Beak + wattle + comb.
+            mob_rect(&mut img, 11, 13, 3, 2, [240, 164, 32, 255]);
+            mob_rect(&mut img, 11, 15, 2, 2, [208, 48, 48, 255]);
+            mob_rect(&mut img, 11, 8, 2, 2, [208, 48, 48, 255]);
+            mob_rect(&mut img, 13, 8, 1, 1, [208, 48, 48, 255]);
+        }
+        MobKind::Zombie => {}
+    }
+    Skin {
+        width: w,
+        height: h,
+        rgba: img.into_raw(),
+        modern: false,
+        slim: false,
+    }
+}
+
+/// Quadruped / chicken model in world space (front faces -Z local).
+pub fn build_mob_mesh(
+    kind: MobKind,
+    skin: &Skin,
+    feet: Vec3,
+    yaw: f32,
+    walk_phase: f32,
+) -> (Vec<Vertex>, Vec<u32>) {
+    if kind == MobKind::Zombie {
+        return build_player_mesh(skin, feet, yaw, 0.0, walk_phase, false, true);
+    }
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+    let back = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+    let to_world = |local: [f32; 3]| -> [f32; 3] {
+        let p = feet + right * local[0] + Vec3::new(0.0, local[1], 0.0) + back * local[2];
+        [p.x, p.y, p.z]
+    };
+    let (sw_w, sw_h) = (skin.width as f32, skin.height as f32);
+    let sw = walk_phase.sin() * 0.6;
+
+    macro_rules! add_part {
+        ($part:expr, $min:expr, $size:expr, $pivot:expr) => {{
+            let part = $part;
+            let pivot: Option<([f32; 3], f32)> = $pivot;
+            let transform = move |p: [f32; 3]| -> [f32; 3] {
+                let local = match pivot {
+                    Some((pv, angle)) => {
+                        let rel = [p[0] - pv[0], p[1] - pv[1], p[2] - pv[2]];
+                        let (s, c) = angle.sin_cos();
+                        [
+                            pv[0] + rel[0],
+                            pv[1] + rel[1] * c - rel[2] * s,
+                            pv[2] + rel[1] * s + rel[2] * c,
+                        ]
+                    }
+                    None => p,
+                };
+                to_world(local)
+            };
+            push_box(&mut verts, &mut indices, &transform, $min, $size, |fi| {
+                let (x, y, w, h) = Skin::face_rect(part, FACES[fi].kind, skin.modern);
+                [
+                    x as f32 / sw_w,
+                    y as f32 / sw_h,
+                    (x + w) as f32 / sw_w,
+                    (y + h) as f32 / sw_h,
+                ]
+            });
+        }};
+    }
+
+    match kind {
+        MobKind::Chicken => {
+            add_part!(BodyPart::Torso, [-0.17, 0.28, -0.22], [0.34, 0.34, 0.44], None);
+            add_part!(BodyPart::Head, [-0.15, 0.6, -0.34], [0.3, 0.3, 0.3], None);
+            add_part!(BodyPart::Head, [-0.09, 0.66, -0.46], [0.18, 0.12, 0.12], None);
+            add_part!(BodyPart::RightLeg, [0.055, 0.0, -0.02], [0.05, 0.28, 0.05], Some(([0.08, 0.28, 0.0], sw)));
+            add_part!(BodyPart::LeftLeg, [-0.105, 0.0, -0.02], [0.05, 0.28, 0.05], Some(([-0.08, 0.28, 0.0], -sw)));
+        }
+        _ => {
+            let leg_h = if kind == MobKind::Pig { 0.38 } else { 0.5 };
+            let body_h = kind.height() - leg_h;
+            let head_s = 0.45;
+            add_part!(BodyPart::Torso, [-0.25, leg_h, -0.45], [0.5, body_h, 0.9], None);
+            add_part!(
+                BodyPart::Head,
+                [-head_s / 2.0, leg_h + body_h - head_s, -0.45 - head_s * 0.82],
+                [head_s, head_s, head_s * 0.9],
+                None
+            );
+            // Trot: diagonal leg pairs swing together.
+            add_part!(BodyPart::LeftLeg, [-0.2, 0.0, -0.35], [0.1, leg_h, 0.1], Some(([-0.15, leg_h, -0.3], sw)));
+            add_part!(BodyPart::RightLeg, [0.1, 0.0, -0.35], [0.1, leg_h, 0.1], Some(([0.15, leg_h, -0.3], -sw)));
+            add_part!(BodyPart::RightLeg, [0.1, 0.0, 0.25], [0.1, leg_h, 0.1], Some(([0.15, leg_h, 0.3], sw)));
+            add_part!(BodyPart::LeftLeg, [-0.2, 0.0, 0.25], [0.1, leg_h, 0.1], Some(([-0.15, leg_h, 0.3], -sw)));
+        }
+    }
+    (verts, indices)
 }

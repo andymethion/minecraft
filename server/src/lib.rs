@@ -12,6 +12,8 @@
 //! (loopback port), so solo and multiplayer share one code path.
 
 use minecraft_common::anticheat;
+use minecraft_common::crafting;
+use minecraft_common::entity::MobKind;
 use minecraft_common::block;
 use minecraft_common::physics::{self, Body, MoveIntent};
 use minecraft_common::player::{death_outcome, GameMode, Inventory};
@@ -82,6 +84,22 @@ struct Player {
     sent_chunks: HashSet<(i32, i32)>,
     last_correction_tick: u64,
     hunger_acc: u32,
+    xp_level: u32,
+    xp_progress: f32,
+    last_attack_tick: u64,
+}
+
+struct MobUnit {
+    id: u32,
+    kind: MobKind,
+    body: Body,
+    home: Vec3,
+    health: f32,
+    target: Option<Vec3>,
+    think: u32,
+    stall: u32,
+    last_pos: Vec3,
+    attack_tick: u64,
 }
 
 struct Conn {
@@ -99,6 +117,8 @@ pub struct Engine {
     players: HashMap<u32, Player>,
     conns: Vec<Conn>,
     next_id: u32,
+    entities: std::collections::HashMap<u32, MobUnit>,
+    next_entity_id: u32,
     tick: u64,
     time_of_day: u32,
     ops: HashSet<String>,
@@ -181,6 +201,8 @@ pub fn serve_with_ready(
         players: HashMap::new(),
         conns: Vec::new(),
         next_id: 1,
+        entities: std::collections::HashMap::new(),
+        next_entity_id: 10_000,
         tick: 0,
         time_of_day: 1000,
         ops,
@@ -264,6 +286,22 @@ pub fn serve_with_ready(
     Ok(())
 }
 
+fn add_xp(p: &mut Player, points: f32) {
+    if points <= 0.0 {
+        return;
+    }
+    loop {
+        let need = 2.0 * p.xp_level as f32 + 7.0;
+        p.xp_progress += points / need;
+        if p.xp_progress >= 1.0 {
+            p.xp_progress -= 1.0;
+            p.xp_level += 1;
+        } else {
+            break;
+        }
+    }
+}
+
 fn load_ops(path: &std::path::Path) -> HashSet<String> {
     let mut ops = HashSet::new();
     if let Ok(text) = std::fs::read_to_string(path) {
@@ -286,6 +324,18 @@ impl Engine {
         match self.world.save(&self.save_path()) {
             Ok(()) => println!("[server] world saved ({} edits)", self.world.diffs.len()),
             Err(e) => eprintln!("[server] save failed: {e}"),
+        }
+    }
+
+    fn sync_vitals(&mut self, pid: u32) {
+        if let Some(p) = self.players.get(&pid) {
+            let msg = ServerMessage::PlayerVitals {
+                health: p.health,
+                hunger: p.hunger,
+                xp_level: p.xp_level.min(255) as u8,
+                xp_progress: p.xp_progress.clamp(0.0, 1.0),
+            };
+            self.send_to_player(pid, msg);
         }
     }
 
@@ -602,6 +652,16 @@ impl Engine {
                     }
                 }
             }
+            ClientMessage::AttackEntity { entity_id } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_attack(pid, entity_id);
+                }
+            }
+            ClientMessage::Craft { recipe_id } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_craft(pid, recipe_id);
+                }
+            }
             ClientMessage::Ping { seq } => {
                 if let Some(pid) = self.conns[idx].player_id {
                     self.send_to_player(pid, ServerMessage::Pong { seq });
@@ -673,6 +733,9 @@ impl Engine {
             sent_chunks: HashSet::new(),
             last_correction_tick: 0,
             hunger_acc: 0,
+            xp_level: 0,
+            xp_progress: 0.0,
+            last_attack_tick: 0,
         };
         self.players.insert(player_id, player);
         self.conns[idx].player_id = Some(player_id);
@@ -717,6 +780,19 @@ impl Engine {
                 pitch: 0.0,
             },
         );
+        let entity_spawns: Vec<ServerMessage> = self
+            .entities
+            .values()
+            .map(|e| ServerMessage::EntitySpawn {
+                entity_id: e.id,
+                kind: e.kind.id(),
+                pos: e.body.pos,
+                yaw: e.body.yaw,
+            })
+            .collect();
+        for m in entity_spawns {
+            self.send_conn(idx, m);
+        }
         self.broadcast_except(
             player_id,
             ServerMessage::PlayerJoined {
@@ -831,13 +907,15 @@ impl Engine {
             p.body.fall_distance = 0.0;
             p.health = 20.0;
             p.hunger = 20;
+            p.xp_level = 0;
+            p.xp_progress = 0.0;
             p.dead = false;
             p.mining = None;
             p.last_client_pos = spawn;
             p.sent_chunks.clear();
         }
         self.send_to_player(pid, ServerMessage::Correction { pos: spawn, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0 });
-        self.send_to_player(pid, ServerMessage::PlayerVitals { health: 20.0, hunger: 20 });
+        self.sync_vitals(pid);
         self.broadcast_system(&format!("{username} respawned"));
     }
 
@@ -928,10 +1006,23 @@ impl Engine {
         self.world.set_block(pos, block::AIR);
         self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
         if mode == GameMode::Survival {
+            let xp = match id {
+                block::COAL_ORE => 3.0,
+                block::IRON_ORE => 2.0,
+                block::GOLD_ORE => 4.0,
+                block::DIAMOND_ORE => 8.0,
+                _ => 0.0,
+            };
+            if xp > 0.0 {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    add_xp(p, xp);
+                }
+            }
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
                 self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
             }
+            self.sync_vitals(pid);
         }
     }
 
@@ -1016,6 +1107,338 @@ impl Engine {
         }
     }
 
+    fn handle_attack(&mut self, pid: u32, entity_id: u32) {
+        let (eye, mode, selected, last_atk) = {
+            match self.players.get(&pid) {
+                Some(p) => (
+                    p.body.eye(),
+                    p.gamemode,
+                    p.inventory.selected_stack().map(|s| s.block_id),
+                    p.last_attack_tick,
+                ),
+                None => return,
+            }
+        };
+        if mode == GameMode::Spectator {
+            return;
+        }
+        // Modern editions have an attack cooldown; 1.8.9 does not.
+        if self.world.version.has_attack_cooldown()
+            && self.tick.saturating_sub(last_atk) < 5
+        {
+            return;
+        }
+        let (kind, centre, health) = match self.entities.get(&entity_id) {
+            Some(e) => (
+                e.kind,
+                e.body.pos + Vec3::new(0.0, e.kind.height() / 2.0, 0.0),
+                e.health,
+            ),
+            None => return,
+        };
+        let dist = eye.distance(centre);
+        if dist > anticheat::max_reach(mode) + kind.half_width() + 0.5 {
+            return;
+        }
+        // Line of sight: no wall closer than the target.
+        let dir = centre - eye;
+        let hit = physics::raycast(eye, dir, dist + 0.5, |x, y, z| {
+            self.world.get_block(BlockPos::new(x, y, z))
+        });
+        if let Some(h) = hit {
+            if h.distance < dist - 0.75 {
+                return;
+            }
+        }
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.last_attack_tick = self.tick;
+        }
+        let damage = if selected == Some(block::ITEM_WOODEN_PICKAXE) { 2.0 } else { 1.0 };
+        let kb = (centre - eye);
+        let kb_flat = Vec3::new(kb.x, 0.0, kb.z).normalize_or_zero();
+        if health - damage <= 0.0 {
+            // Death: drops + XP to the attacker, despawn for everyone.
+            let drops: Vec<(u16, u8)> = kind
+                .drops()
+                .iter()
+                .map(|(item, min, max)| {
+                    let roll = minecraft_common::worldgen::hash3(self.tick as i64, entity_id as i32, *item as i32, 0);
+                    let span = (*max - *min + 1) as u32;
+                    (*item, min + (roll % span) as u8)
+                })
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            if let Some(p) = self.players.get_mut(&pid) {
+                for (item, n) in drops {
+                    p.inventory.give(item, n);
+                }
+                add_xp(p, kind.xp());
+            }
+            self.entities.remove(&entity_id);
+            self.broadcast(ServerMessage::EntityDespawn { entity_id });
+            let inv = self.players.get(&pid).map(|p| p.inventory.clone());
+            if let Some(inv) = inv {
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+            }
+            self.sync_vitals(pid);
+        } else {
+            if let Some(e) = self.entities.get_mut(&entity_id) {
+                e.health -= damage;
+                e.body.vel += kb_flat * 6.0 + Vec3::new(0.0, 4.0, 0.0);
+                let msg = ServerMessage::EntityMove {
+                    entity_id,
+                    pos: e.body.pos,
+                    yaw: e.body.yaw,
+                    pitch: e.body.pitch,
+                    health: e.health,
+                    on_ground: e.body.on_ground,
+                };
+                e.target = Some(
+                    self.players.get(&pid).map(|p| p.body.pos).unwrap_or(e.body.pos),
+                );
+                self.broadcast(msg);
+            }
+        }
+    }
+
+    fn handle_craft(&mut self, pid: u32, recipe_id: u16) {
+        let recipe = match crafting::by_id(recipe_id) {
+            Some(r) => *r,
+            None => return,
+        };
+        let (mode, allowed) = {
+            match self.players.get_mut(&pid) {
+                Some(p) => (p.gamemode, p.action_limiter.allow()),
+                None => return,
+            }
+        };
+        if !allowed || mode == GameMode::Spectator {
+            return;
+        }
+        let crafted = {
+            let p = self.players.get_mut(&pid).unwrap();
+            if mode == GameMode::Creative {
+                p.inventory.give(recipe.output_id, recipe.output_count);
+                true
+            } else {
+                crafting::craft(&mut p.inventory, &recipe)
+            }
+        };
+        if !crafted {
+            self.send_to_player(
+                pid,
+                ServerMessage::System {
+                    text: "You don't have the ingredients for that recipe.".into(),
+                },
+            );
+            return;
+        }
+        let inv = self.players.get(&pid).map(|p| p.inventory.clone());
+        if let Some(inv) = inv {
+            self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+        }
+    }
+
+    fn tick_entities(&mut self, dt: f32) {
+        // --- spawning (every second, near a player, on dry land) ---
+        if self.tick % 20 == 0 && self.entities.len() < 24 {
+            if let Some((pid, ppos)) = self
+                .players
+                .keys()
+                .min()
+                .copied()
+                .map(|id| (id, self.players[&id].body.pos))
+            {
+                let h1 = minecraft_common::worldgen::hash3(self.tick as i64, pid as i32, 7, 0);
+                let h2 = minecraft_common::worldgen::hash3(self.tick as i64, pid as i32, 8, 0);
+                let angle = (h1 % 628) as f32 / 100.0;
+                let dist = 18.0 + (h2 % 15) as f32;
+                let tx = (ppos.x + angle.sin() * dist).floor() as i32;
+                let tz = (ppos.z + angle.cos() * dist).floor() as i32;
+                let (cx, cz) = (tx.div_euclid(16), tz.div_euclid(16));
+                self.world.ensure_chunk(cx, cz);
+                let sy = self.world.surface_y(tx, tz);
+                let top = self.world.get_block(BlockPos::new(tx, sy, tz));
+                if matches!(top, block::GRASS_BLOCK | block::SNOW_BLOCK | block::DIRT) {
+                    let night = (13000..23000).contains(&self.time_of_day);
+                    let roll = minecraft_common::worldgen::hash3(self.tick as i64, 99, 5, 0) % 100;
+                    let kind = if night && roll < 35 {
+                        MobKind::Zombie
+                    } else {
+                        [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken]
+                            [(h1 % 4) as usize]
+                    };
+                    let id = self.next_entity_id;
+                    self.next_entity_id += 1;
+                    let mut body = Body::new(Vec3::new(tx as f32 + 0.5, (sy + 1) as f32, tz as f32 + 0.5));
+                    body.half_width = kind.half_width();
+                    body.height = kind.height();
+                    let spawn_pos = body.pos;
+                    self.entities.insert(
+                        id,
+                        MobUnit {
+                            id,
+                            kind,
+                            body,
+                            home: spawn_pos,
+                            health: kind.health(),
+                            target: None,
+                            think: 0,
+                            stall: 0,
+                            last_pos: spawn_pos,
+                            attack_tick: 0,
+                        },
+                    );
+                    self.broadcast(ServerMessage::EntitySpawn {
+                        entity_id: id,
+                        kind: kind.id(),
+                        pos: spawn_pos,
+                        yaw: 0.0,
+                    });
+                }
+            }
+        }
+
+        // --- per-entity AI + physics ---
+        let player_snapshot: Vec<(u32, Vec3, GameMode)> = self
+            .players
+            .iter()
+            .map(|(id, p)| (*id, p.body.pos, p.gamemode))
+            .collect();
+        let mut damage_events: Vec<(u32, Vec3, Vec3)> = Vec::new(); // player, from, push
+        let mut despawn: Vec<u32> = Vec::new();
+        let mut move_msgs: Vec<ServerMessage> = Vec::new();
+
+        for e in self.entities.values_mut() {
+            let prev_pos = e.body.pos;
+            e.think = e.think.saturating_sub(1);
+            // Target selection.
+            let mut desired: Option<Vec3> = e.target;
+            if e.kind.hostile() {
+                let nearest = player_snapshot
+                    .iter()
+                    .filter(|(_, pos, mode)| *mode != GameMode::Spectator)
+                    .min_by_key(|(_, pos, _)| {
+                        (e.body.pos.distance_squared(*pos) * 100.0) as u32
+                    })
+                    .filter(|(_, pos, _)| e.body.pos.distance(*pos) < 18.0)
+                    .map(|(_, pos, _)| *pos);
+                desired = nearest.or(desired);
+            } else if e.think == 0 {
+                e.think = 20 + (e.id % 10) as u32;
+                let h = minecraft_common::worldgen::hash3(self.tick as i64, e.id as i32, 11, 0);
+                let angle = (h % 628) as f32 / 100.0;
+                let dist = 2.0 + (h % 6) as f32;
+                let tx = (e.home.x + angle.sin() * dist).floor() as i32;
+                let tz = (e.home.z + angle.cos() * dist).floor() as i32;
+                let (cx, cz) = (tx.div_euclid(16), tz.div_euclid(16));
+                if self.world.chunk(cx, cz).is_some() {
+                    let sy = self.world.surface_y(tx, tz);
+                    let top = self.world.get_block(BlockPos::new(tx, sy, tz));
+                    if top != block::WATER && top != block::AIR {
+                        desired = Some(Vec3::new(tx as f32 + 0.5, (sy + 1) as f32, tz as f32 + 0.5));
+                    } else {
+                        desired = None;
+                    }
+                }
+            }
+            e.target = desired;
+
+            // Movement toward the target (or decay to idle).
+            let speed = e.kind.speed();
+            match e.target {
+                Some(t) => {
+                    let to = t - e.body.pos;
+                    let flat = Vec3::new(to.x, 0.0, to.z);
+                    let dist = flat.length();
+                    if dist < 0.6 && !e.kind.hostile() {
+                        e.target = None;
+                        e.body.vel.x = 0.0;
+                        e.body.vel.z = 0.0;
+                    } else if dist > 0.01 {
+                        let dir = flat / dist;
+                        let k = 1.0 - (-4.0 * dt).exp();
+                        e.body.vel.x += (dir.x * speed - e.body.vel.x) * k;
+                        e.body.vel.z += (dir.z * speed - e.body.vel.z) * k;
+                        e.body.yaw = (-dir.x).atan2(-dir.z);
+                    }
+                }
+                None => {
+                    let decay = (1.0 - 4.0 * dt).max(0.0);
+                    e.body.vel.x *= decay;
+                    e.body.vel.z *= decay;
+                }
+            }
+
+            // Hop when pushing against an obstacle for a while.
+            let moved = (e.body.pos - prev_pos).length();
+            if e.body.on_ground && moved < 0.02 && e.target.is_some() {
+                e.stall += 1;
+                if e.stall > 15 {
+                    e.body.vel.y = 8.5;
+                    e.stall = 0;
+                }
+            } else {
+                e.stall = 0;
+            }
+
+            physics::step(&self.world, &mut e.body, dt, true);
+            e.last_pos = e.body.pos;
+
+            // Hostile contact damage.
+            if e.kind.hostile() {
+                for (pid, ppos, mode) in &player_snapshot {
+                    if *mode == GameMode::Spectator {
+                        continue;
+                    }
+                    let d = e.body.pos.distance(*ppos);
+                    if d < 1.5 && self.tick >= e.attack_tick + 20 {
+                        e.attack_tick = self.tick;
+                        damage_events.push((*pid, e.body.pos, (*ppos - e.body.pos).normalize_or_zero()));
+                        break;
+                    }
+                }
+            }
+
+            // Despawn far from every player.
+            if !player_snapshot.is_empty()
+                && player_snapshot
+                    .iter()
+                    .all(|(_, pos, _)| e.body.pos.distance(*pos) > 80.0)
+            {
+                despawn.push(e.id);
+                continue;
+            }
+
+            move_msgs.push(ServerMessage::EntityMove {
+                entity_id: e.id,
+                pos: e.body.pos,
+                yaw: e.body.yaw,
+                pitch: e.body.pitch,
+                health: e.health,
+                on_ground: e.body.on_ground,
+            });
+        }
+
+        for id in despawn {
+            if self.entities.remove(&id).is_some() {
+                self.broadcast(ServerMessage::EntityDespawn { entity_id: id });
+            }
+        }
+        for (pid, from, dir) in damage_events {
+            if let Some(p) = self.players.get_mut(&pid) {
+                if p.gamemode.takes_damage() && !p.dead {
+                    p.health -= 2.0;
+                    p.body.vel += dir * 7.0 + Vec3::new(0.0, 4.0, 0.0);
+                }
+            }
+            self.sync_vitals(pid);
+        }
+        for m in move_msgs {
+            self.broadcast(m);
+        }
+    }
+
     fn tick_simulation(&mut self) {
         let dt = 0.05f32;
         let ids: Vec<u32> = self.players.keys().copied().collect();
@@ -1093,14 +1516,15 @@ impl Engine {
                     "{username} died{}",
                     if self.config.hardcore { " (hardcore: permanent spectator)" } else { "" }
                 ));
-                self.send_to_player(pid, ServerMessage::PlayerVitals { health: 0.0, hunger: 0 });
+                self.sync_vitals(pid);
                 vitals_changed = false;
             } else if vitals_changed {
                 let (h, hu) = {
                     let p = &self.players[&pid];
                     (p.health, p.hunger)
                 };
-                self.send_to_player(pid, ServerMessage::PlayerVitals { health: h, hunger: hu });
+                let _ = (h, hu);
+                self.sync_vitals(pid);
             }
 
             // Movement mismatch detection (anti-cheat).
@@ -1150,6 +1574,7 @@ impl Engine {
         for m in moves {
             self.broadcast(m);
         }
+        self.tick_entities(dt);
 
         self.time_of_day = (self.time_of_day + 1) % 24000;
         if self.tick % 20 == 0 {

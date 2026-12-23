@@ -38,12 +38,16 @@ fn server_handshake_and_chunks() {
     stream.flush().unwrap();
 
     let mut saw_welcome = false;
+    let mut my_id = 0u32;
+    let mut my_pos = minecraft_common::Vec3::ZERO;
     let mut chunks = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline && (!saw_welcome || chunks < 3) {
         let frame = read_frame(&mut stream).expect("frame").expect("server closed");
         match decode_server(&frame).unwrap() {
-            ServerMessage::Welcome { seed, gamemode, .. } => {
+            ServerMessage::Welcome { player_id, seed, gamemode, spawn, .. } => {
+                my_id = player_id;
+                my_pos = spawn;
                 assert_eq!(seed, 4242);
                 assert_eq!(gamemode, GameMode::Creative);
                 saw_welcome = true;
@@ -73,6 +77,80 @@ fn server_handshake_and_chunks() {
     });
     write_frame(&mut stream, &mv).unwrap();
     stream.flush().unwrap();
+
+    // Mobs: wait for a spawn near the player, fly to it with
+    // movement intent (creative flight), then attack it to death.
+    let mut mob_id: Option<u32> = None;
+    let mut mob_pos = minecraft_common::Vec3::ZERO;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while mob_id.is_none() && std::time::Instant::now() < deadline {
+        let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+        if let ServerMessage::EntitySpawn { entity_id, pos, .. } = decode_server(&frame).unwrap() {
+            mob_id = Some(entity_id);
+            mob_pos = pos;
+        }
+    }
+    let mob_id = mob_id.expect("a mob should spawn near the player");
+    let mut mob_dead = false;
+    for _ in 0..400 {
+        if mob_dead {
+            break;
+        }
+        let to_mob = mob_pos - my_pos;
+        let dist = to_mob.length();
+        let yaw = (-to_mob.x).atan2(-to_mob.z);
+        if dist > 4.0 {
+            let mv = encode_client(&ClientMessage::MoveInput {
+                seq: 100,
+                forward: 1.0,
+                strafe: 0.0,
+                jump: false,
+                sneak: false,
+                sprint: true,
+                fly_up: dist > 6.0 && to_mob.y > 1.0,
+                fly_down: to_mob.y < -1.0,
+                fly_toggle: false,
+                yaw,
+                pitch: 0.0,
+                client_pos: my_pos,
+            });
+            write_frame(&mut stream, &mv).unwrap();
+        } else {
+            let atk = encode_client(&ClientMessage::AttackEntity { entity_id: mob_id });
+            write_frame(&mut stream, &atk).unwrap();
+        }
+        stream.flush().unwrap();
+        let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+        match decode_server(&frame).unwrap() {
+            ServerMessage::EntityMove { entity_id, pos, .. } if entity_id == mob_id => {
+                mob_pos = pos;
+            }
+            ServerMessage::EntityDespawn { entity_id } if entity_id == mob_id => {
+                mob_dead = true;
+            }
+            ServerMessage::PlayerMoved { player_id, pos, .. } if player_id == my_id => {
+                my_pos = pos;
+            }
+            _ => {}
+        }
+    }
+    assert!(mob_dead, "mob survived the approach+attack loop");
+
+    // Crafting (creative: no ingredient consumption, output is granted).
+    let craft = encode_client(&ClientMessage::Craft { recipe_id: 3 }); // sticks
+    write_frame(&mut stream, &craft).unwrap();
+    stream.flush().unwrap();
+    let mut got_sticks = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !got_sticks && std::time::Instant::now() < deadline {
+        let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+        if let ServerMessage::InventorySync { inventory } = decode_server(&frame).unwrap() {
+            if inventory.count_of(minecraft_common::block::ITEM_STICK) > 0 {
+                got_sticks = true;
+            }
+        }
+    }
+    assert!(got_sticks, "crafting sticks did not reach the client inventory");
 
     // A second player joins: the first must be told about them (and
     // about their skin placeholder), proving broadcast multiplayer.

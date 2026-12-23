@@ -218,6 +218,7 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "chest" => [168, 122, 52, 255],
         "tnt_side" | "tnt_top" | "tnt_bottom" => [219, 68, 18, 255],
         "clay" => [159, 164, 177, 255],
+        "wool" => [238, 238, 238, 255],
         "calcite" => [226, 226, 221, 255],
         "polished_calcite" => [218, 218, 212, 255],
         "chiseled_packed_ice" => [138, 183, 230, 255],

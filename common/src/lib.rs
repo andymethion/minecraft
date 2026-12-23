@@ -7,6 +7,8 @@
 //! (legacy 1.8.9 and modern layouts).
 
 pub mod anticheat;
+pub mod crafting;
+pub mod entity;
 pub mod block;
 pub mod faithful;
 pub mod physics;

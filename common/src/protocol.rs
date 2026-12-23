@@ -74,6 +74,12 @@ pub enum ClientMessage {
     Ping {
         seq: u64,
     },
+    AttackEntity {
+        entity_id: u32,
+    },
+    Craft {
+        recipe_id: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +147,8 @@ pub enum ServerMessage {
     PlayerVitals {
         health: f32,
         hunger: u8,
+        xp_level: u8,
+        xp_progress: f32,
     },
     InventorySync {
         inventory: Inventory,
@@ -154,6 +162,23 @@ pub enum ServerMessage {
     },
     Kick {
         reason: String,
+    },
+    EntitySpawn {
+        entity_id: u32,
+        kind: u8,
+        pos: Vec3,
+        yaw: f32,
+    },
+    EntityMove {
+        entity_id: u32,
+        pos: Vec3,
+        yaw: f32,
+        pitch: f32,
+        health: f32,
+        on_ground: bool,
+    },
+    EntityDespawn {
+        entity_id: u32,
     },
 }
 
@@ -380,6 +405,14 @@ pub fn encode_client(msg: &ClientMessage) -> Vec<u8> {
             w.u8(0x0A);
             w.u64(*seq);
         }
+        ClientMessage::AttackEntity { entity_id } => {
+            w.u8(0x0B);
+            w.u32(*entity_id);
+        }
+        ClientMessage::Craft { recipe_id } => {
+            w.u8(0x0C);
+            w.u16(*recipe_id);
+        }
     }
     w.buf
 }
@@ -436,6 +469,8 @@ pub fn decode_client(data: &[u8]) -> Result<ClientMessage, String> {
         0x08 => ClientMessage::Respawn,
         0x09 => ClientMessage::SetGamemode { mode: r.u8()? },
         0x0A => ClientMessage::Ping { seq: r.u64()? },
+        0x0B => ClientMessage::AttackEntity { entity_id: r.u32()? },
+        0x0C => ClientMessage::Craft { recipe_id: r.u16()? },
         other => return Err(format!("unknown client message id {other:#x}")),
     })
 }
@@ -536,10 +571,17 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.f32(*yaw);
             w.f32(*pitch);
         }
-        ServerMessage::PlayerVitals { health, hunger } => {
+        ServerMessage::PlayerVitals {
+            health,
+            hunger,
+            xp_level,
+            xp_progress,
+        } => {
             w.u8(0x8C);
             w.f32(*health);
             w.u8(*hunger);
+            w.u8(*xp_level);
+            w.f32(*xp_progress);
         }
         ServerMessage::InventorySync { inventory } => {
             w.u8(0x8D);
@@ -556,6 +598,38 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
         ServerMessage::Kick { reason } => {
             w.u8(0x90);
             w.string(reason);
+        }
+        ServerMessage::EntitySpawn {
+            entity_id,
+            kind,
+            pos,
+            yaw,
+        } => {
+            w.u8(0x91);
+            w.u32(*entity_id);
+            w.u8(*kind);
+            w.vec3(*pos);
+            w.f32(*yaw);
+        }
+        ServerMessage::EntityMove {
+            entity_id,
+            pos,
+            yaw,
+            pitch,
+            health,
+            on_ground,
+        } => {
+            w.u8(0x92);
+            w.u32(*entity_id);
+            w.vec3(*pos);
+            w.f32(*yaw);
+            w.f32(*pitch);
+            w.f32(*health);
+            w.bool_(*on_ground);
+        }
+        ServerMessage::EntityDespawn { entity_id } => {
+            w.u8(0x93);
+            w.u32(*entity_id);
         }
     }
     w.buf
@@ -619,11 +693,28 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
         0x8C => ServerMessage::PlayerVitals {
             health: r.f32()?,
             hunger: r.u8()?,
+            xp_level: r.u8()?,
+            xp_progress: r.f32()?,
         },
         0x8D => ServerMessage::InventorySync { inventory: r.inventory()? },
         0x8E => ServerMessage::TimeSync { time: r.u32()? },
         0x8F => ServerMessage::Pong { seq: r.u64()? },
         0x90 => ServerMessage::Kick { reason: r.string()? },
+        0x91 => ServerMessage::EntitySpawn {
+            entity_id: r.u32()?,
+            kind: r.u8()?,
+            pos: r.vec3()?,
+            yaw: r.f32()?,
+        },
+        0x92 => ServerMessage::EntityMove {
+            entity_id: r.u32()?,
+            pos: r.vec3()?,
+            yaw: r.f32()?,
+            pitch: r.f32()?,
+            health: r.f32()?,
+            on_ground: r.bool_()?,
+        },
+        0x93 => ServerMessage::EntityDespawn { entity_id: r.u32()? },
         other => return Err(format!("unknown server message id {other:#x}")),
     })
 }
@@ -687,6 +778,8 @@ mod tests {
             ClientMessage::Respawn,
             ClientMessage::SetGamemode { mode: 1 },
             ClientMessage::Ping { seq: 77 },
+            ClientMessage::AttackEntity { entity_id: 10001 },
+            ClientMessage::Craft { recipe_id: 4 },
         ];
         for m in msgs {
             let bytes = encode_client(&m);
@@ -738,11 +831,14 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.0,
             },
-            ServerMessage::PlayerVitals { health: 12.5, hunger: 17 },
+            ServerMessage::PlayerVitals { health: 12.5, hunger: 17, xp_level: 3, xp_progress: 0.25 },
             ServerMessage::InventorySync { inventory: inv },
             ServerMessage::TimeSync { time: 1000 },
             ServerMessage::Pong { seq: 5 },
             ServerMessage::Kick { reason: "bye".into() },
+            ServerMessage::EntitySpawn { entity_id: 10001, kind: 1, pos: Vec3::new(1.0, 2.0, 3.0), yaw: 0.5 },
+            ServerMessage::EntityMove { entity_id: 10001, pos: Vec3::ONE, yaw: 0.0, pitch: 0.0, health: 7.0, on_ground: true },
+            ServerMessage::EntityDespawn { entity_id: 10001 },
         ];
         for m in msgs {
             let bytes = encode_server(&m);
