@@ -285,6 +285,9 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: 
                         shear_z: 0.0,
                         tile: Some("stone"),
                     }],
+                    block::END_PORTAL => {
+                        vec![BoxSpec { min: [0.0, 0.4375, 0.0], size: [1.0, 0.125, 1.0], shear_z: 0.0, tile: None }]
+                    }
                     block::NETHER_PORTAL => {
                         let along_x = world.get_block(minecraft_common::world::BlockPos::new(wx + 1, y, wz))
                             == block::NETHER_PORTAL
@@ -744,6 +747,7 @@ pub fn mob_skin(kind: MobKind) -> Skin {
         MobKind::Chicken => [242, 242, 242, 255],
         MobKind::Zombie => [96, 140, 80, 255],
         MobKind::PiglinZombie => [196, 140, 120, 255],
+        MobKind::EnderDragon => [28, 26, 38, 255],
     };
     mob_rect(&mut img, 0, 0, w, h, base);
     // Head front region is (8,8)-(16,16) in the classic layout.
@@ -804,6 +808,11 @@ pub fn mob_skin(kind: MobKind) -> Skin {
             mob_rect(&mut img, 16, 16, 24, 16, [110, 76, 48, 255]);
             mob_rect(&mut img, 4, 16, 8, 16, [70, 52, 40, 255]);
             mob_rect(&mut img, 16, 48 - 32, 8, 16, [70, 52, 40, 255]);
+        }
+        MobKind::EnderDragon => {
+            mob_rect(&mut img, 10, 10, 2, 2, [205, 130, 255, 255]);
+            mob_rect(&mut img, 13, 10, 2, 2, [205, 130, 255, 255]);
+            mob_rect(&mut img, 9, 13, 6, 2, [90, 70, 120, 255]);
         }
         MobKind::Zombie => {}
     }

@@ -10,6 +10,7 @@ pub enum MobKind {
     Chicken,
     Zombie,
     PiglinZombie,
+    EnderDragon,
 }
 
 impl MobKind {
@@ -21,6 +22,7 @@ impl MobKind {
             4 => Some(MobKind::Chicken),
             5 => Some(MobKind::Zombie),
             6 => Some(MobKind::PiglinZombie),
+            7 => Some(MobKind::EnderDragon),
             _ => None,
         }
     }
@@ -33,6 +35,7 @@ impl MobKind {
             MobKind::Chicken => 4,
             MobKind::Zombie => 5,
             MobKind::PiglinZombie => 6,
+            MobKind::EnderDragon => 7,
         }
     }
 
@@ -44,6 +47,7 @@ impl MobKind {
             MobKind::Chicken => "Chicken",
             MobKind::Zombie => "Zombie",
             MobKind::PiglinZombie => "Zombified Piglin",
+            MobKind::EnderDragon => "Ender Dragon",
         }
     }
 
@@ -53,6 +57,7 @@ impl MobKind {
             MobKind::Sheep => 8.0,
             MobKind::Chicken => 4.0,
             MobKind::Zombie | MobKind::PiglinZombie => 20.0,
+            MobKind::EnderDragon => 200.0,
         }
     }
 
@@ -61,6 +66,7 @@ impl MobKind {
             MobKind::Pig | MobKind::Cow | MobKind::Sheep => 0.45,
             MobKind::Chicken => 0.3,
             MobKind::Zombie | MobKind::PiglinZombie => 0.3,
+            MobKind::EnderDragon => 2.5,
         }
     }
 
@@ -70,6 +76,7 @@ impl MobKind {
             MobKind::Cow | MobKind::Sheep => 1.3,
             MobKind::Chicken => 0.7,
             MobKind::Zombie | MobKind::PiglinZombie => 1.95,
+            MobKind::EnderDragon => 3.0,
         }
     }
 
@@ -91,6 +98,7 @@ impl MobKind {
             MobKind::Pig | MobKind::Sheep | MobKind::Chicken => 1.0,
             MobKind::Cow => 2.0,
             MobKind::Zombie | MobKind::PiglinZombie => 5.0,
+            MobKind::EnderDragon => 0.0,
         }
     }
 
@@ -103,6 +111,7 @@ impl MobKind {
             MobKind::Chicken => &[(ITEM_FEATHER, 0, 2), (ITEM_RAW_CHICKEN, 1, 1)],
             MobKind::Zombie => &[(ITEM_ROTTEN_FLESH, 0, 2)],
             MobKind::PiglinZombie => &[(ITEM_ROTTEN_FLESH, 0, 2), (ITEM_GOLD_NUGGET, 0, 2)],
+            MobKind::EnderDragon => &[],
         }
     }
 }
@@ -113,7 +122,7 @@ mod tests {
 
     #[test]
     fn kinds_roundtrip_and_drop_items_exist() {
-        for k in [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken, MobKind::Zombie, MobKind::PiglinZombie] {
+        for k in [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken, MobKind::Zombie, MobKind::PiglinZombie, MobKind::EnderDragon] {
             assert_eq!(MobKind::from_id(k.id()), Some(k));
             for (item, min, max) in k.drops() {
                 assert!(crate::block::def(*item).is_some(), "drop item {item} not in registry");

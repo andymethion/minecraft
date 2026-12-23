@@ -208,6 +208,47 @@ impl Default for VanillaSession {
     }
 }
 
+/// Build the fixed End structures (arrival platform + return
+/// portal fountain) the first time an End world is materialized.
+/// Idempotent: once the return portal exists, nothing is touched
+/// (player edits are respected).
+fn ensure_end_features(w: &mut World) {
+    w.ensure_chunk(0, 0);
+    w.ensure_chunk(6, 0);
+    if w.get_block(BlockPos::new(0, 61, 0)) == block::END_PORTAL {
+        return;
+    }
+    // Arrival platform (obsidian) at the vanilla spot.
+    for x in 98..=102 {
+        for z in -2..=2 {
+            w.set_block(BlockPos::new(x, 49, z), block::OBSIDIAN);
+            w.set_block(BlockPos::new(x, 50, z), block::AIR);
+            w.set_block(BlockPos::new(x, 51, z), block::AIR);
+        }
+    }
+    // Return-portal fountain: bedrock pillar with a 5x5 top,
+    // portal blocks filling the inner 3x3 at y=61.
+    for y in 44..=60 {
+        w.set_block(BlockPos::new(0, y, 0), block::BEDROCK);
+    }
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            let edge = dx.abs().max(dz.abs()) == 2;
+            w.set_block(
+                BlockPos::new(dx, 61, dz),
+                if edge { block::BEDROCK } else { block::END_PORTAL },
+            );
+        }
+    }
+}
+
+const END_PORTAL_RING: [(i32, i32); 12] = [
+    (-1, -2), (0, -2), (1, -2),
+    (-2, -1), (-2, 0), (-2, 1),
+    (-1, 2), (0, 2), (1, 2),
+    (2, -1), (2, 0), (2, 1),
+];
+
 fn uuid_for_name(name: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     let h1 = minecraft_common::worldgen::hash64(name.bytes().fold(0xcbf2_9ce4u64, |a, b| {
@@ -302,6 +343,7 @@ pub struct Engine {
     wire_power: HashMap<(i32, BlockPos), u8>,
     portals: HashSet<(i32, BlockPos)>,
     nether: Option<World>,
+    end: Option<World>,
     next_entity_id: u32,
     tick: u64,
     time_of_day: u32,
@@ -379,6 +421,14 @@ pub fn serve_with_ready(
         s.set_nonblocking(true).ok();
     }
 
+    let end_world = match World::load(&config.world_path.join("end").join("world.dat")) {
+        Ok(Some(mut w)) => {
+            w.end = true;
+            println!("[server] loaded the_end ({} edits)", w.diffs.len());
+            Some(w)
+        }
+        _ => None,
+    };
     let nether_world = match World::load(&config.world_path.join("nether").join("world.dat")) {
         Ok(Some(mut w)) => {
             w.nether = true;
@@ -397,6 +447,7 @@ pub fn serve_with_ready(
         furnaces: std::collections::HashMap::new(),
         chests: std::collections::HashMap::new(),
         nether: nether_world,
+        end: end_world,
         portals: HashSet::new(),
         wires: HashSet::new(),
         components: HashSet::new(),
@@ -678,13 +729,29 @@ impl Engine {
     fn world_for(&self, dim: i32) -> &World {
         if dim == -1 {
             self.nether.as_ref().unwrap_or(&self.world)
+        } else if dim == 1 {
+            self.end.as_ref().unwrap_or(&self.world)
         } else {
             &self.world
         }
     }
 
     fn dimension_world_mut(&mut self, dim: i32) -> &mut World {
-        if dim == -1 {
+        if dim == 1 {
+            if self.end.is_none() {
+                let mut w = World::new(
+                    minecraft_common::worldgen::end_seed(self.world.seed),
+                    self.world.version,
+                );
+                w.end = true;
+                w.gamemode = self.world.gamemode;
+                w.hardcore = self.world.hardcore;
+                self.end = Some(w);
+            }
+            ensure_end_features(self.end.as_mut().unwrap());
+            self.ensure_end_dragon();
+            self.end.as_mut().unwrap()
+        } else if dim == -1 {
             if self.nether.is_none() {
                 let mut w = World::new(
                     minecraft_common::worldgen::nether_seed(self.world.seed),
@@ -730,6 +797,12 @@ impl Engine {
             let nether_path = self.config.world_path.join("nether").join("world.dat");
             if let Err(e) = nw.save(&nether_path) {
                 eprintln!("[server] nether save failed: {e}");
+            }
+        }
+        if let Some(ew) = &self.end {
+            let end_path = self.config.world_path.join("end").join("world.dat");
+            if let Err(e) = ew.save(&end_path) {
+                eprintln!("[server] end save failed: {e}");
             }
         }
         match self.world.save(&self.save_path()) {
@@ -2074,7 +2147,7 @@ impl Engine {
                     }
                 }
                 if let Ok(chunk) = minecraft_common::world::Chunk::deserialize(data) {
-                    out.push(vanilla26::chunk_data_light_packet(*cx, *cz, &chunk, dim == -1));
+                    out.push(vanilla26::chunk_data_light_packet(*cx, *cz, &chunk, if dim == -1 { 1 } else if dim == 1 { 2 } else { 0 }));
                 }
                 out
             }
@@ -3659,7 +3732,7 @@ impl Engine {
             return;
         }
         let id = self.world_for(dim).get_block(pos);
-        if id == block::AIR || block::is_fluid(id) || id == block::NETHER_PORTAL {
+        if id == block::AIR || block::is_fluid(id) || id == block::NETHER_PORTAL || id == block::END_PORTAL {
             return;
         }
         if id == block::BEDROCK && mode == GameMode::Survival {
@@ -3699,6 +3772,7 @@ impl Engine {
                 block::ITEM_FLINT
             }
             (_, when) if when == block::BEDROCK => id,
+            (_, block::END_PORTAL_FRAME_EYE) => block::ITEM_EYE_OF_ENDER,
             (TargetVersion::Modern264, block::COAL_ORE) => block::ITEM_COAL,
             (TargetVersion::Modern264, block::IRON_ORE) => block::ITEM_RAW_IRON,
             (TargetVersion::Modern264, block::GOLD_ORE) => block::ITEM_RAW_GOLD,
@@ -3774,6 +3848,9 @@ impl Engine {
         self.recompute_redstone();
         if id == block::OBSIDIAN {
             self.prune_portals_near(dim, pos);
+        }
+        if id == block::END_PORTAL_FRAME || id == block::END_PORTAL_FRAME_EYE {
+            self.prune_end_portals_near(dim, pos);
         }
         if mode == GameMode::Survival {
             let xp = match id {
@@ -4048,7 +4125,9 @@ impl Engine {
                 self.dimension_world_mut(pdim).ensure_chunk(cx, cz);
                 let sy = self.world_for(pdim).surface_y(tx, tz);
                 let top = self.world_for(pdim).get_block(BlockPos::new(tx, sy, tz));
-                let dry_land = if pdim == -1 {
+                let dry_land = if pdim == 1 {
+                    false
+                } else if pdim == -1 {
                     matches!(top, block::NETHERRACK | block::SOUL_SAND)
                 } else {
                     matches!(top, block::GRASS_BLOCK | block::SNOW_BLOCK | block::DIRT)
@@ -4113,6 +4192,36 @@ impl Engine {
             let mdim = e.dimension;
             let prev_pos = e.body.pos;
             e.think = e.think.saturating_sub(1);
+            // The dragon flies a slow circle over the arena and
+            // never despawns or lands (basics: no attacks yet).
+            if e.kind == MobKind::EnderDragon {
+                let ang = self.tick as f32 * 0.01;
+                let target = Vec3::new(
+                    ang.cos() * 36.0,
+                    74.0 + (self.tick as f32 * 0.05).sin() * 4.0,
+                    ang.sin() * 36.0,
+                );
+                let to = target - e.body.pos;
+                let dist = to.length();
+                let mv = if dist > 0.45 { to / dist * 0.45 } else { to };
+                e.body.pos += mv;
+                e.body.vel = if dt > 0.0 { mv / dt } else { Vec3::ZERO };
+                if mv.length_squared() > 0.0001 {
+                    e.body.yaw = (-mv.x).atan2(-mv.z);
+                }
+                e.body.pitch = 0.0;
+                e.body.on_ground = false;
+                e.last_pos = e.body.pos;
+                move_msgs.push((mdim, ServerMessage::EntityMove {
+                    entity_id: e.id,
+                    pos: e.body.pos,
+                    yaw: e.body.yaw,
+                    pitch: e.body.pitch,
+                    health: e.health,
+                    on_ground: false,
+                }));
+                continue;
+            }
             // Target selection.
             let mut desired: Option<Vec3> = e.target;
             if e.kind.hostile() {
@@ -4133,9 +4242,10 @@ impl Engine {
                 let tx = (e.home.x + angle.sin() * dist).floor() as i32;
                 let tz = (e.home.z + angle.cos() * dist).floor() as i32;
                 let (cx, cz) = (tx.div_euclid(16), tz.div_euclid(16));
-                if (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).chunk(cx, cz).is_some() {
-                    let sy = (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).surface_y(tx, tz);
-                    let top = (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).get_block(BlockPos::new(tx, sy, tz));
+                let mworld = if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else if mdim == 1 { self.end.as_ref().unwrap_or(&self.world) } else { &self.world };
+                if mworld.chunk(cx, cz).is_some() {
+                    let sy = mworld.surface_y(tx, tz);
+                    let top = mworld.get_block(BlockPos::new(tx, sy, tz));
                     if top != block::WATER && top != block::AIR {
                         desired = Some(Vec3::new(tx as f32 + 0.5, (sy + 1) as f32, tz as f32 + 0.5));
                     } else {
@@ -4183,7 +4293,7 @@ impl Engine {
                 e.stall = 0;
             }
 
-            physics::step((if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }), &mut e.body, dt, true);
+            physics::step(if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else if mdim == 1 { self.end.as_ref().unwrap_or(&self.world) } else { &self.world }, &mut e.body, dt, true);
             e.last_pos = e.body.pos;
 
             // Hostile contact damage.
@@ -4204,8 +4314,8 @@ impl Engine {
                 }
             }
 
-            // Despawn far from every player.
-            if player_snapshot
+            // Despawn far from every player (never the dragon).
+            if e.kind != MobKind::EnderDragon && player_snapshot
                 .iter()
                 .filter(|(_, _, _, d)| *d == mdim)
                 .all(|(_, pos, _, _)| e.body.pos.distance(*pos) > 80.0)
@@ -5060,7 +5170,13 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         let id = self.world_for(dim).get_block(pos);
         if !matches!(
             id,
-            block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED | block::OBSIDIAN
+            block::LEVER
+                | block::LEVER_ON
+                | block::BUTTON
+                | block::BUTTON_PRESSED
+                | block::OBSIDIAN
+                | block::END_PORTAL_FRAME
+                | block::END_PORTAL_FRAME_EYE
         ) {
             return;
         }
@@ -5090,6 +5206,28 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
             if h.block != pos && h.distance < dist - 0.75 {
                 return;
             }
+        }
+        // Eye of Ender on an end-portal frame (creative exception
+        // documented: creative players need not hold the eye).
+        if id == block::END_PORTAL_FRAME || id == block::END_PORTAL_FRAME_EYE {
+            if id == block::END_PORTAL_FRAME {
+                if selected != Some(block::ITEM_EYE_OF_ENDER) && mode != GameMode::Creative {
+                    return;
+                }
+                if mode == GameMode::Survival {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.inventory.take_one(block::ITEM_EYE_OF_ENDER);
+                    }
+                }
+                self.dimension_world_mut(dim)
+                    .set_block(pos, block::END_PORTAL_FRAME_EYE);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::END_PORTAL_FRAME_EYE },
+                );
+            }
+            self.try_activate_end_portal(dim, pos);
+            return;
         }
         // Ignition: flint & steel on a valid obsidian frame.
         if id == block::OBSIDIAN {
@@ -5186,8 +5324,11 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
     }
 
     fn recompute_redstone(&mut self) {
-        for dim in [0, -1] {
+        for dim in [0, -1, 1] {
             if dim == -1 && self.nether.is_none() {
+                continue;
+            }
+            if dim == 1 && self.end.is_none() {
                 continue;
             }
             let any = self.wires.iter().any(|(d, _)| *d == dim)
@@ -5394,7 +5535,135 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         }
     }
 
-    fn travel_player(&mut self, pid: u32) {
+    fn ensure_end_dragon(&mut self) {
+        if self.end.is_none() {
+            return;
+        }
+        if self
+            .entities
+            .values()
+            .any(|e| e.kind == MobKind::EnderDragon && e.dimension == 1)
+        {
+            return;
+        }
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        let kind = MobKind::EnderDragon;
+        let mut body = Body::new(Vec3::new(24.5, 72.0, 0.5));
+        body.half_width = kind.half_width();
+        body.height = kind.height();
+        let spawn_pos = body.pos;
+        self.entities.insert(
+            id,
+            MobUnit {
+                id,
+                kind,
+                dimension: 1,
+                body,
+                home: spawn_pos,
+                health: kind.health(),
+                target: None,
+                think: 0,
+                stall: 0,
+                last_pos: spawn_pos,
+                attack_tick: 0,
+            },
+        );
+        self.broadcast_in_dimension(
+            1,
+            ServerMessage::EntitySpawn {
+                entity_id: id,
+                kind: kind.id(),
+                pos: spawn_pos,
+                yaw: 0.0,
+            },
+        );
+    }
+
+    /// Fill the 3x3 interior with portal blocks when every frame
+    /// in the ring around `clicked` holds an eye.
+    fn try_activate_end_portal(&mut self, dim: i32, clicked: BlockPos) {
+        for (rx, rz) in END_PORTAL_RING {
+            let centre = BlockPos::new(clicked.x - rx, clicked.y, clicked.z - rz);
+            let (ring_filled, interior_air) = {
+                let w = self.world_for(dim);
+                let ring_filled = END_PORTAL_RING.iter().all(|(ox, oz)| {
+                    w.get_block(BlockPos::new(centre.x + ox, centre.y, centre.z + oz))
+                        == block::END_PORTAL_FRAME_EYE
+                });
+                let interior_air = (-1..=1).all(|dx| {
+                    (-1..=1).all(|dz| {
+                        w.get_block(BlockPos::new(centre.x + dx, centre.y, centre.z + dz))
+                            == block::AIR
+                    })
+                });
+                (ring_filled, interior_air)
+            };
+            if !ring_filled || !interior_air {
+                continue;
+            }
+            let mut updates = Vec::new();
+            {
+                let w = self.dimension_world_mut(dim);
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let pos = BlockPos::new(centre.x + dx, centre.y, centre.z + dz);
+                        w.set_block(pos, block::END_PORTAL);
+                        updates.push(pos);
+                    }
+                }
+            }
+            for pos in updates {
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::END_PORTAL },
+                );
+            }
+            return;
+        }
+    }
+
+    /// Remove portal blocks whose frame ring broke near `broken`.
+    fn prune_end_portals_near(&mut self, dim: i32, broken: BlockPos) {
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                let centre = BlockPos::new(broken.x + dx, broken.y, broken.z + dz);
+                let ring_filled = {
+                    let w = self.world_for(dim);
+                    END_PORTAL_RING.iter().all(|(ox, oz)| {
+                        matches!(
+                            w.get_block(BlockPos::new(centre.x + ox, centre.y, centre.z + oz)),
+                            block::END_PORTAL_FRAME | block::END_PORTAL_FRAME_EYE
+                        )
+                    })
+                };
+                if ring_filled {
+                    continue;
+                }
+                let mut updates = Vec::new();
+                {
+                    let w = self.dimension_world_mut(dim);
+                    for ix in -1..=1 {
+                        for iz in -1..=1 {
+                            let pos = BlockPos::new(centre.x + ix, centre.y, centre.z + iz);
+                            if w.get_block(pos) == block::END_PORTAL {
+                                w.set_block(pos, block::AIR);
+                                updates.push(pos);
+                            }
+                        }
+                    }
+                }
+                for pos in updates {
+                    self.broadcast_in_dimension(
+                        dim,
+                        ServerMessage::BlockUpdate { pos, block_id: block::AIR },
+                    );
+                }
+            }
+        }
+    }
+
+    fn travel_player(&mut self, pid: u32, end_portal: bool) {
         let (old_dim, username, skin_png, pos, yaw, pitch) = {
             match self.players.get(&pid) {
                 Some(p) => (
@@ -5408,94 +5677,113 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
                 None => return,
             }
         };
-        let to_dim = if old_dim == 0 { -1 } else { 0 };
-        let mapped_x = if to_dim == -1 { (pos.x / 8.0).floor() } else { pos.x * 8.0 };
-        let mapped_z = if to_dim == -1 { (pos.z / 8.0).floor() } else { pos.z * 8.0 };
-        let mapped_y = pos.y.clamp(4.0, if to_dim == -1 { 100.0 } else { 250.0 });
-        let target = Vec3::new(mapped_x, mapped_y, mapped_z);
-        // Ensure the destination world exists.
-        {
-            let _ = self.dimension_world_mut(to_dim);
-        }
-        let nearest: Option<BlockPos> = self
-            .portals
-            .iter()
-            .filter(|(d, _)| *d == to_dim)
-            .map(|(_, p)| *p)
-            .min_by_key(|p| {
-                let c = Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5);
-                (c.distance_squared(target) * 100.0) as u64
-            })
-            .filter(|p| {
-                Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5).distance(target) < 128.0
-            });
-        let dest_feet: Vec3 = if let Some(cell) = nearest {
-            let mut bottom = cell;
-            while self.world_for(to_dim).get_block(bottom.offset(0, -1, 0)) == block::NETHER_PORTAL {
-                bottom = bottom.offset(0, -1, 0);
+        let to_dim: i32;
+        let dest_feet: Vec3;
+        let arrival_yaw: f32;
+        if end_portal {
+            if old_dim == 0 {
+                to_dim = 1;
+                let _ = self.dimension_world_mut(to_dim);
+                dest_feet = Vec3::new(100.5, 50.0, 0.5);
+                arrival_yaw = std::f32::consts::FRAC_PI_2;
+            } else {
+                to_dim = 0;
+                dest_feet = self.world.spawn_point();
+                arrival_yaw = yaw;
             }
-            Vec3::new(bottom.x as f32 + 0.5, bottom.y as f32, bottom.z as f32 + 0.5)
         } else {
-            // Build a fresh portal frame at the mapped position.
-            let mx = mapped_x.floor() as i32;
-            let mz = mapped_z.floor() as i32;
-            let bx = mx - 1;
-            let mut updates: Vec<(BlockPos, u16)> = Vec::new();
-            let platform_id = if to_dim == -1 { block::NETHERRACK } else { block::STONE };
+            to_dim = if old_dim == 0 { -1 } else { 0 };
+            let mapped_x = if to_dim == -1 { (pos.x / 8.0).floor() } else { pos.x * 8.0 };
+            let mapped_z = if to_dim == -1 { (pos.z / 8.0).floor() } else { pos.z * 8.0 };
+            let mapped_y = pos.y.clamp(4.0, if to_dim == -1 { 100.0 } else { 250.0 });
+            let target = Vec3::new(mapped_x, mapped_y, mapped_z);
+            // Ensure the destination world exists.
             {
-                let w = self.dimension_world_mut(to_dim);
-                w.ensure_chunk(bx.div_euclid(16), mz.div_euclid(16));
-                let gy = w.surface_y(mx, mz).clamp(2, if to_dim == -1 { 110 } else { 240 });
-                let mut set = |w: &mut World, p: BlockPos, id: u16, ups: &mut Vec<(BlockPos, u16)>| {
-                    w.set_block(p, id);
-                    ups.push((p, id));
-                };
-                for x in bx..=bx + 3 {
-                    set(w, BlockPos::new(x, gy, mz), platform_id, &mut updates);
-                    set(w, BlockPos::new(x, gy + 1, mz), block::OBSIDIAN, &mut updates);
-                    set(w, BlockPos::new(x, gy + 5, mz), block::OBSIDIAN, &mut updates);
-                }
-                for y in gy + 2..=gy + 4 {
-                    set(w, BlockPos::new(bx, y, mz), block::OBSIDIAN, &mut updates);
-                    set(w, BlockPos::new(bx + 3, y, mz), block::OBSIDIAN, &mut updates);
-                    set(w, BlockPos::new(bx + 1, y, mz), block::NETHER_PORTAL, &mut updates);
-                    set(w, BlockPos::new(bx + 2, y, mz), block::NETHER_PORTAL, &mut updates);
-                }
-                (bx, gy)
-            };
-            let (bx, gy) = {
-                // recompute from the updates: bottom frame row is gy+1
-                let bottom_y = updates
-                    .iter()
-                    .filter(|(_, id)| *id == block::NETHER_PORTAL)
-                    .map(|(p, _)| p.y)
-                    .min()
-                    .unwrap_or(35);
-                let min_x = updates
-                    .iter()
-                    .filter(|(_, id)| *id == block::NETHER_PORTAL)
-                    .map(|(p, _)| p.x)
-                    .min()
-                    .unwrap_or(mx);
-                (min_x, bottom_y)
-            };
-            let _ = (bx, gy);
-            for (p, id) in &updates {
-                if *id == block::NETHER_PORTAL {
-                    self.portals.insert((to_dim, *p));
-                }
-                self.broadcast_in_dimension(
-                    to_dim,
-                    ServerMessage::BlockUpdate { pos: *p, block_id: *id },
-                );
+                let _ = self.dimension_world_mut(to_dim);
             }
-            let first_portal = updates
+            let nearest: Option<BlockPos> = self
+                .portals
                 .iter()
-                .find(|(_, id)| *id == block::NETHER_PORTAL)
-                .map(|(p, _)| *p)
-                .unwrap_or(BlockPos::new(mx, 35, mz));
-            Vec3::new(first_portal.x as f32 + 0.5, first_portal.y as f32, first_portal.z as f32 + 0.5)
-        };
+                .filter(|(d, _)| *d == to_dim)
+                .map(|(_, p)| *p)
+                .min_by_key(|p| {
+                    let c = Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5);
+                    (c.distance_squared(target) * 100.0) as u64
+                })
+                .filter(|p| {
+                    Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5).distance(target) < 128.0
+                });
+            dest_feet = if let Some(cell) = nearest {
+                let mut bottom = cell;
+                while self.world_for(to_dim).get_block(bottom.offset(0, -1, 0)) == block::NETHER_PORTAL {
+                    bottom = bottom.offset(0, -1, 0);
+                }
+                Vec3::new(bottom.x as f32 + 0.5, bottom.y as f32, bottom.z as f32 + 0.5)
+            } else {
+                // Build a fresh portal frame at the mapped position.
+                let mx = mapped_x.floor() as i32;
+                let mz = mapped_z.floor() as i32;
+                let bx = mx - 1;
+                let mut updates: Vec<(BlockPos, u16)> = Vec::new();
+                let platform_id = if to_dim == -1 { block::NETHERRACK } else { block::STONE };
+                {
+                    let w = self.dimension_world_mut(to_dim);
+                    w.ensure_chunk(bx.div_euclid(16), mz.div_euclid(16));
+                    let gy = w.surface_y(mx, mz).clamp(2, if to_dim == -1 { 110 } else { 240 });
+                    let mut set = |w: &mut World, p: BlockPos, id: u16, ups: &mut Vec<(BlockPos, u16)>| {
+                        w.set_block(p, id);
+                        ups.push((p, id));
+                    };
+                    for x in bx..=bx + 3 {
+                        set(w, BlockPos::new(x, gy, mz), platform_id, &mut updates);
+                        set(w, BlockPos::new(x, gy + 1, mz), block::OBSIDIAN, &mut updates);
+                        set(w, BlockPos::new(x, gy + 5, mz), block::OBSIDIAN, &mut updates);
+                    }
+                    for y in gy + 2..=gy + 4 {
+                        set(w, BlockPos::new(bx, y, mz), block::OBSIDIAN, &mut updates);
+                        set(w, BlockPos::new(bx + 3, y, mz), block::OBSIDIAN, &mut updates);
+                        set(w, BlockPos::new(bx + 1, y, mz), block::NETHER_PORTAL, &mut updates);
+                        set(w, BlockPos::new(bx + 2, y, mz), block::NETHER_PORTAL, &mut updates);
+                    }
+                    (bx, gy)
+                };
+                let (bx, gy) = {
+                    // recompute from the updates: bottom frame row is gy+1
+                    let bottom_y = updates
+                        .iter()
+                        .filter(|(_, id)| *id == block::NETHER_PORTAL)
+                        .map(|(p, _)| p.y)
+                        .min()
+                        .unwrap_or(35);
+                    let min_x = updates
+                        .iter()
+                        .filter(|(_, id)| *id == block::NETHER_PORTAL)
+                        .map(|(p, _)| p.x)
+                        .min()
+                        .unwrap_or(mx);
+                    (min_x, bottom_y)
+                };
+                let _ = (bx, gy);
+                for (p, id) in &updates {
+                    if *id == block::NETHER_PORTAL {
+                        self.portals.insert((to_dim, *p));
+                    }
+                    self.broadcast_in_dimension(
+                        to_dim,
+                        ServerMessage::BlockUpdate { pos: *p, block_id: *id },
+                    );
+                }
+                let first_portal = updates
+                    .iter()
+                    .find(|(_, id)| *id == block::NETHER_PORTAL)
+                    .map(|(p, _)| *p)
+                    .unwrap_or(BlockPos::new(mx, 35, mz));
+                Vec3::new(first_portal.x as f32 + 0.5, first_portal.y as f32, first_portal.z as f32 + 0.5)
+            };
+
+            arrival_yaw = yaw;
+        }
+        let yaw = arrival_yaw;
 
         // Leave the old dimension (others), switch, arrive (others).
         self.broadcast_in_dimension(old_dim, ServerMessage::PlayerLeft { player_id: pid });
@@ -5523,10 +5811,10 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         self.send_to_player(
             pid,
             ServerMessage::System {
-                text: if to_dim == -1 {
-                    "You arrived in the Nether.".into()
-                } else {
-                    "You returned to the Overworld.".into()
+                text: match to_dim {
+                    -1 => "You arrived in the Nether.".into(),
+                    1 => "You arrived in the End.".into(),
+                    _ => "You returned to the Overworld.".into(),
                 },
             },
         );
@@ -5582,7 +5870,7 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         let dt = 0.05f32;
         let ids: Vec<u32> = self.players.keys().copied().collect();
         let mut moves: Vec<(i32, ServerMessage)> = Vec::new();
-        let mut travel_pids: Vec<u32> = Vec::new();
+        let mut travel_pids: Vec<(u32, bool)> = Vec::new();
 
         for pid in ids {
             // Clone what we need to avoid holding borrows.
@@ -5749,16 +6037,25 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
                         eye.y.floor() as i32,
                         eye.z.floor() as i32,
                     );
-                    w.get_block(feet_block) == block::NETHER_PORTAL
-                        || w.get_block(eye_block) == block::NETHER_PORTAL
+                    (
+                        w.get_block(feet_block) == block::NETHER_PORTAL
+                            || w.get_block(eye_block) == block::NETHER_PORTAL,
+                        w.get_block(feet_block) == block::END_PORTAL
+                            || w.get_block(eye_block) == block::END_PORTAL,
+                    )
                 };
+                let (in_nether_portal, in_end_portal) = in_portal;
+                let threshold = if in_end_portal { 20 } else { 80 };
                 let cooldown = self.players[&pid].portal_cooldown_until;
-                if in_portal && gamemode != GameMode::Spectator && self.tick >= cooldown {
+                if (in_nether_portal || in_end_portal)
+                    && gamemode != GameMode::Spectator
+                    && self.tick >= cooldown
+                {
                     if let Some(p) = self.players.get_mut(&pid) {
                         p.portal_time += 1;
-                        if p.portal_time >= 80 {
+                        if p.portal_time >= threshold {
                             p.portal_time = 0;
-                            travel_pids.push(pid);
+                            travel_pids.push((pid, in_end_portal));
                         }
                     }
                 } else if let Some(p) = self.players.get_mut(&pid) {
@@ -5784,8 +6081,8 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         for (d, m) in moves {
             self.broadcast_in_dimension(d, m);
         }
-        for pid in travel_pids {
-            self.travel_player(pid);
+        for (pid, is_end) in travel_pids {
+            self.travel_player(pid, is_end);
         }
         self.tick_entities(dt);
         self.tick_redstone_buttons();

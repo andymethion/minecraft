@@ -61,6 +61,10 @@ pub const SOUL_SAND: u16 = 50;
 pub const NETHER_BRICK: u16 = 51;
 pub const MAGMA_BLOCK: u16 = 52;
 pub const NETHER_PORTAL: u16 = 53;
+pub const END_STONE: u16 = 54;
+pub const END_PORTAL_FRAME: u16 = 55;
+pub const END_PORTAL_FRAME_EYE: u16 = 56;
+pub const END_PORTAL: u16 = 57;
 
 // Item IDs (non-block items share the stack ID space, >= 1000).
 pub const ITEM_STICK: u16 = 1000;
@@ -93,6 +97,7 @@ pub const ITEM_GOLD_INGOT: u16 = 1026;
 pub const ITEM_FLINT_AND_STEEL: u16 = 1027;
 pub const ITEM_FLINT: u16 = 1028;
 pub const ITEM_GOLD_NUGGET: u16 = 1029;
+pub const ITEM_EYE_OF_ENDER: u16 = 1030;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDef {
@@ -202,6 +207,10 @@ pub const DEFS: &[BlockDef] = &[
     d(NETHER_BRICK, "minecraft:nether_bricks", "Nether Bricks", true, true, false, 2.0, Some(112), false, "nether_bricks", "nether_bricks", "nether_bricks"),
     d(MAGMA_BLOCK, "minecraft:magma_block", "Magma Block", true, true, false, 0.5, Some(152), true, "magma", "magma", "magma"),
     d(NETHER_PORTAL, "minecraft:nether_portal", "Nether Portal", false, false, false, 100.0, Some(119), false, "nether_portal", "nether_portal", "nether_portal"),
+    d(END_STONE, "minecraft:end_stone", "End Stone", true, true, false, 3.0, Some(121), false, "end_stone", "end_stone", "end_stone"),
+    d(END_PORTAL_FRAME, "minecraft:end_portal_frame", "End Portal Frame", true, true, false, 100.0, Some(120), false, "end_portal_frame", "end_portal_frame", "end_portal_frame"),
+    d(END_PORTAL_FRAME_EYE, "minecraft:end_portal_frame", "End Portal Frame (with Eye)", true, true, false, 100.0, Some(120), false, "end_portal_frame", "end_portal_frame", "end_portal_frame"),
+    d(END_PORTAL, "minecraft:end_portal", "End Portal", false, false, false, 100.0, Some(122), false, "end_portal", "end_portal", "end_portal"),
     // Items (not placeable blocks): solid=false, tiles resolve to "missing".
     d(ITEM_STICK, "minecraft:stick", "Stick", false, false, false, 0.0, Some(280), false, "missing", "missing", "missing"),
     d(ITEM_WOODEN_PICKAXE, "minecraft:wooden_pickaxe", "Wooden Pickaxe", false, false, false, 0.0, Some(274), false, "missing", "missing", "missing"),
@@ -233,6 +242,7 @@ pub const DEFS: &[BlockDef] = &[
     d(ITEM_FLINT_AND_STEEL, "minecraft:flint_and_steel", "Flint and Steel", false, false, false, 0.0, Some(259), false, "missing", "missing", "missing"),
     d(ITEM_FLINT, "minecraft:flint", "Flint", false, false, false, 0.0, Some(287), false, "missing", "missing", "missing"),
     d(ITEM_GOLD_NUGGET, "minecraft:gold_nugget", "Gold Nugget", false, false, false, 0.0, Some(371), false, "missing", "missing", "missing"),
+    d(ITEM_EYE_OF_ENDER, "minecraft:ender_eye", "Eye of Ender", false, false, false, 0.0, Some(381), false, "missing", "missing", "missing"),
 ];
 
 pub fn def(id: u16) -> Option<&'static BlockDef> {

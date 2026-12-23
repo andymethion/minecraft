@@ -221,6 +221,73 @@ pub fn nether_seed(overworld_seed: i64) -> i64 {
     overworld_seed ^ 0x4e45_5448_4552
 }
 
+/// Seed derivation for the End dimension (from the overworld seed).
+pub fn end_seed(overworld_seed: i64) -> i64 {
+    overworld_seed ^ 0x454e_4450_4f52
+}
+
+/// Obsidian pillars around the dragon arena: (center_x, center_z, top_y).
+/// Ten pillars in a ring; heights vary deterministically.
+pub fn end_pillars() -> Vec<(i32, i32, i32)> {
+    let mut out = Vec::new();
+    for i in 0..10 {
+        let angle = (i as f32) * (std::f32::consts::TAU / 10.0) + 0.35;
+        let radius = 44.0 + ((i * 37) % 29) as f32;
+        let x = (angle.cos() * radius).round() as i32;
+        let z = (angle.sin() * radius).round() as i32;
+        let top = 76 + ((i * 13) % 4) as i32 * 10;
+        out.push((x, z, top));
+    }
+    out
+}
+
+/// End terrain: one main island of end stone with a flattened
+/// arena near the centre, fading out to void at the edges, plus
+/// the obsidian pillars (bedrock foot, stone-brick shaft).
+pub fn generate_end_chunk(seed: i64, _version: TargetVersion, cx: i32, cz: i32) -> Chunk {
+    let mut chunk = Chunk::empty();
+    let pillars = end_pillars();
+    for lx in 0..16i32 {
+        for lz in 0..16i32 {
+            let wx = cx * 16 + lx;
+            let wz = cz * 16 + lz;
+            let r = ((wx * wx + wz * wz) as f32).sqrt();
+            if r > 108.0 {
+                continue;
+            }
+            let dome = (1.0 - (r / 108.0).powi(2)).max(0.0) * 20.0;
+            let mut h = 46.0 + dome + fbm2(seed ^ 0x454e, wx, wz) * 5.0;
+            if r < 30.0 {
+                // Flatten the arena around the return portal.
+                let flat = 54.0 + fbm2(seed ^ 0x4152, wx, wz) * 1.5;
+                let t = (r / 30.0).clamp(0.0, 1.0);
+                h = flat * (1.0 - t) + h * t;
+            }
+            let h = (h.round() as i32).clamp(20, 100);
+            for y in 0..=h {
+                if y == 0 {
+                    chunk.set_local(lx, y, lz, BEDROCK);
+                    continue;
+                }
+                // Sparse caves below the surface.
+                if y > 5 && y < h - 5 && noise3(seed ^ 0xca11, wx, y, wz, 12.0) > 0.82 {
+                    continue;
+                }
+                chunk.set_local(lx, y, lz, END_STONE);
+            }
+            // Obsidian pillars: bedrock foot, stone-brick shaft.
+            if let Some(&(_, _, top)) = pillars.iter().find(|(px, pz, _)| *px == wx && *pz == wz) {
+                for y in 44..top {
+                    let id = if y == 44 { BEDROCK } else { STONE_BRICKS };
+                    chunk.set_local(lx, y, lz, id);
+                }
+                chunk.set_local(lx, top, lz, STONE_BRICKS);
+            }
+        }
+    }
+    chunk
+}
+
 /// Nether terrain: netherrack caverns under a bedrock ceiling,
 /// lava lakes in the low areas, glowstone near the roof, soul-sand
 /// flats and magma pockets.

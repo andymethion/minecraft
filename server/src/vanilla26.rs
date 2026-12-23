@@ -215,6 +215,10 @@ pub fn state_id(id: u16) -> i32 {
         x if x == block::NETHER_BRICK => 8046,
         x if x == block::MAGMA_BLOCK => 13556,
         x if x == block::NETHER_PORTAL => 6033,
+        x if x == block::END_PORTAL => 8180,
+        x if x == block::END_PORTAL_FRAME_EYE => 8181,
+        x if x == block::END_PORTAL_FRAME => 8185,
+        x if x == block::END_STONE => 8189,
         x if x == block::CALCITE => 23329,
         // 26.4-only blocks appended after the 1.21.4 palette (27865).
         x if x == block::BRITTLE_ICE => 27866,
@@ -264,6 +268,9 @@ pub fn item_id(id: u16) -> Option<i32> {
         x if x == block::NETHER_BRICK => 388,
         x if x == block::PACKED_ICE => 486,
         x if x == block::MAGMA_BLOCK => 539,
+        x if x == block::END_PORTAL_FRAME => 398,
+        x if x == block::END_PORTAL_FRAME_EYE => 398,
+        x if x == block::END_STONE => 399,
         x if x == block::REDSTONE_WIRE || x == block::REDSTONE_WIRE_ON => 680,
         x if x == block::LEVER || x == block::LEVER_ON => 695,
         x if x == block::TNT => 702,
@@ -289,6 +296,7 @@ pub fn item_id(id: u16) -> Option<i32> {
         x if x == block::ITEM_COOKED_CHICKEN => 1040,
         x if x == block::ITEM_ROTTEN_FLESH => 1041,
         x if x == block::ITEM_GOLD_NUGGET => 1045,
+        x if x == block::ITEM_EYE_OF_ENDER => 1055,
         x if x == block::ITEM_LEATHER_HELMET => 887,
         x if x == block::ITEM_LEATHER_CHESTPLATE => 888,
         x if x == block::ITEM_LEATHER_LEGGINGS => 889,
@@ -330,6 +338,7 @@ pub fn entity_type_id(kind: u8) -> i32 {
         Some(MobKind::Chicken) => 25,
         Some(MobKind::Zombie) => 143,
         Some(MobKind::PiglinZombie) => 146,
+        Some(MobKind::EnderDragon) => 41,
         None => 147, // player
     }
 }
@@ -539,6 +548,8 @@ pub fn login_play_packet(
 ) -> Vec<u8> {
     let (dim_type, dim_name) = if dimension == -1 {
         (1, "minecraft:the_nether")
+    } else if dimension == 1 {
+        (2, "minecraft:the_end")
     } else {
         (0, "minecraft:overworld")
     };
@@ -574,6 +585,8 @@ pub fn login_play_packet(
 pub fn respawn_play_packet(dimension: i32, gamemode: u8, seed: i64) -> Vec<u8> {
     let (dim_type, dim_name) = if dimension == -1 {
         (1, "minecraft:the_nether")
+    } else if dimension == 1 {
+        (2, "minecraft:the_end")
     } else {
         (0, "minecraft:overworld")
     };
@@ -851,7 +864,7 @@ fn paletted_container(data: &[u16]) -> Vec<u8> {
     b
 }
 
-pub fn chunk_data_light_packet(cx: i32, cz: i32, chunk: &Chunk, nether: bool) -> Vec<u8> {
+pub fn chunk_data_light_packet(cx: i32, cz: i32, chunk: &Chunk, biome_id: i32) -> Vec<u8> {
     let mut data: Vec<u8> = Vec::new();
     for sec in chunk.sections.iter() {
         match sec {
@@ -873,9 +886,9 @@ pub fn chunk_data_light_packet(cx: i32, cz: i32, chunk: &Chunk, nether: bool) ->
                 data.extend_from_slice(&paletted_container(&s.data[..]));
             }
         }
-        // Biomes: single-valued (plains 0 / nether_wastes 1).
+        // Biomes: single-valued (0 plains, 1 nether_wastes, 2 the_end).
         data.push(0);
-        write_varint(&mut data, if nether { 1 } else { 0 });
+        write_varint(&mut data, biome_id);
     }
     let mut b = Vec::new();
     b.extend_from_slice(&cx.to_be_bytes());
@@ -977,7 +990,7 @@ mod tests {
     fn chunk_packet_shape() {
         let mut chunk = Chunk::empty();
         chunk.set_local(0, 64, 0, block::STONE);
-        let p = chunk_data_light_packet(3, -2, &chunk, false);
+        let p = chunk_data_light_packet(3, -2, &chunk, 0);
         let mut r = Reader::new(&p);
         assert_eq!(r.varint().unwrap(), 0x2e);
         assert_eq!(r.i32().unwrap(), 3);

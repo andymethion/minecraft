@@ -228,6 +228,9 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "nether_bricks" => [70, 28, 28, 255],
         "magma" => [120, 40, 20, 255],
         "nether_portal" => [120, 40, 180, 200],
+        "end_stone" => [219, 223, 176, 255],
+        "end_portal_frame" => [46, 58, 52, 255],
+        "end_portal" => [16, 12, 38, 255],
         "calcite" => [226, 226, 221, 255],
         "polished_calcite" => [218, 218, 212, 255],
         "chiseled_packed_ice" => [138, 183, 230, 255],
@@ -627,6 +630,33 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
                         px(&mut img, x, y, [150, 70, 210, 205]);
                     }
                 }
+            }
+        }
+        "end_stone" => {
+            blob(&mut img, &mut rng, [226, 222, 168, 255], 10, 3);
+            blob(&mut img, &mut rng, [200, 206, 150, 255], 8, 2);
+            stone_overlay(&mut img, &mut rng, [176, 186, 130, 255], [232, 230, 190, 255]);
+        }
+        "end_portal_frame" => {
+            blob(&mut img, &mut rng, [62, 78, 70, 255], 10, 3);
+            blob(&mut img, &mut rng, [34, 46, 40, 255], 8, 2);
+            stone_overlay(&mut img, &mut rng, [28, 38, 34, 255], [92, 108, 96, 255]);
+        }
+        "end_portal" => {
+            for y in 0..s {
+                for x in 0..s {
+                    let band = ((x as f32 * 0.3).sin() + (y as f32 * 0.22).cos()).abs();
+                    if band > 1.3 {
+                        px(&mut img, x, y, [30, 22, 70, 255]);
+                    } else {
+                        px(&mut img, x, y, [12, 10, 34, 255]);
+                    }
+                }
+            }
+            for _ in 0..40 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                px(&mut img, x, y, [190, 200, 255, 255]);
             }
         }
         "clay" => {
