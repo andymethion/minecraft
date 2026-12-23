@@ -1,0 +1,21 @@
+[package]
+name = "minecraft-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "minecraft-client"
+path = "src/main.rs"
+
+[dependencies]
+minecraft-common = { path = "../common" }
+minecraft-server = { path = "../server" }
+winit = "0.30"
+wgpu = "24"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"

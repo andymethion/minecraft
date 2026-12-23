@@ -1,0 +1,1222 @@
+//! Authoritative multiplayer server for the Rust reimplementation.
+//!
+//! One thread, non-blocking sockets, a fixed 20 TPS tick. Clients
+//! send movement *intent* and interaction *requests*; this crate
+//! simulates physics with the shared `minecraft-common` code,
+//! validates reach/line-of-sight/mining-time, owns inventories, and
+//! broadcasts only state it computed itself. A tampered client
+//! therefore cannot fly, speed-hack, nuke blocks from across the
+//! map, or duplicate items: every effect is re-derived here.
+//!
+//! The same server runs embedded inside the client for singleplayer
+//! (loopback port), so solo and multiplayer share one code path.
+
+use minecraft_common::anticheat;
+use minecraft_common::block;
+use minecraft_common::physics::{self, Body, MoveIntent};
+use minecraft_common::player::{death_outcome, GameMode, Inventory};
+use minecraft_common::protocol::{self, ClientMessage, ServerMessage};
+use minecraft_common::version::TargetVersion;
+use minecraft_common::world::{BlockPos, World};
+use minecraft_common::Vec3;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Sender};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub seed: Option<i64>,
+    pub version: TargetVersion,
+    pub gamemode: GameMode,
+    /// Hardcore flag on survival: first death = permanent spectator.
+    pub hardcore: bool,
+    pub world_path: PathBuf,
+    pub view_distance: i32,
+    pub max_players: usize,
+    pub motd: String,
+    /// Username treated as owner/operator (integrated solo server).
+    pub owner: Option<String>,
+    pub lan_announce: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            bind: "0.0.0.0:25565".into(),
+            seed: None,
+            version: TargetVersion::Modern264,
+            gamemode: GameMode::Survival,
+            hardcore: false,
+            world_path: PathBuf::from("world"),
+            view_distance: 5,
+            max_players: 20,
+            motd: "A Rust Minecraft".into(),
+            owner: None,
+            lan_announce: true,
+        }
+    }
+}
+
+struct Player {
+    id: u32,
+    username: String,
+    body: Body,
+    gamemode: GameMode,
+    health: f32,
+    hunger: u8,
+    inventory: Inventory,
+    flying: bool,
+    intent: MoveIntent,
+    last_client_pos: Vec3,
+    mining: Option<(BlockPos, u64)>,
+    skin_png: Vec<u8>,
+    op: bool,
+    dead: bool,
+    violations: Vec<Instant>,
+    chat_limiter: anticheat::RateLimiter,
+    action_limiter: anticheat::RateLimiter,
+    sent_chunks: HashSet<(i32, i32)>,
+    last_correction_tick: u64,
+    hunger_acc: u32,
+}
+
+struct Conn {
+    stream: TcpStream,
+    inbound: Vec<u8>,
+    outbound: Vec<u8>,
+    player_id: Option<u32>,
+    dead: bool,
+    closing_after_flush: bool,
+}
+
+pub struct Engine {
+    config: ServerConfig,
+    world: World,
+    players: HashMap<u32, Player>,
+    conns: Vec<Conn>,
+    next_id: u32,
+    tick: u64,
+    time_of_day: u32,
+    ops: HashSet<String>,
+    started: Instant,
+}
+
+pub fn serve(config: ServerConfig) -> Result<(), String> {
+    serve_with_ready(config, None)
+}
+
+pub fn serve_with_ready(
+    config: ServerConfig,
+    ready: Option<Sender<SocketAddr>>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(&config.bind)
+        .map_err(|e| format!("bind {} failed: {e}", config.bind))?;
+    listener.set_nonblocking(true).ok();
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    if let Some(tx) = ready {
+        let _ = tx.send(addr);
+    }
+
+    // World: load saved diffs if present, else fresh from seed.
+    let world_file = config.world_path.join("world.dat");
+    let mut world = match World::load(&world_file)? {
+        Some(w) => {
+            println!("[server] loaded world seed={} ({} edits)", w.seed, w.diffs.len());
+            w
+        }
+        None => {
+            let seed = config.seed.unwrap_or_else(|| {
+                let n = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(42);
+                n
+            });
+            World::new(seed, config.version)
+        }
+    };
+    world.ensure_chunk(0, 0);
+
+    let ops = load_ops(&config.world_path.join("ops.txt"));
+
+    // Console commands thread.
+    let (console_tx, console_rx) = channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    if console_tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // LAN announcement socket (UDP broadcast, clients can scan it).
+    let lan_socket = if config.lan_announce {
+        UdpSocket::bind("0.0.0.0:0").ok()
+    } else {
+        None
+    };
+    if let Some(s) = &lan_socket {
+        s.set_broadcast(true).ok();
+        s.set_nonblocking(true).ok();
+    }
+
+    let mut engine = Engine {
+        config,
+        world,
+        players: HashMap::new(),
+        conns: Vec::new(),
+        next_id: 1,
+        tick: 0,
+        time_of_day: 1000,
+        ops,
+        started: Instant::now(),
+    };
+    println!("[server] listening on {addr} (version {}, mode {})", engine.config.version.display(), engine.config.gamemode.label());
+    println!("[server] type 'stop', 'save', 'list', 'seed', 'say <msg>'");
+
+    let tick_len = Duration::from_millis(50);
+    let mut last_announce = Instant::now() - Duration::from_secs(10);
+
+    'main: loop {
+        let tick_start = engine.started + engine.tick.max(1) as u32 * tick_len;
+        let now = Instant::now();
+        if tick_start > now {
+            std::thread::sleep((tick_start - now).min(Duration::from_millis(10)));
+        }
+
+        // Console commands.
+        while let Ok(cmd) = console_rx.try_recv() {
+            if engine.handle_console(&cmd) {
+                break 'main;
+            }
+        }
+
+        // Accept new connections.
+        loop {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    stream.set_nonblocking(true).ok();
+                    stream.set_nodelay(true).ok();
+                    println!("[server] connection from {peer}");
+                    engine.conns.push(Conn {
+                        stream,
+                        inbound: Vec::new(),
+                        outbound: Vec::new(),
+                        player_id: None,
+                        dead: false,
+                        closing_after_flush: false,
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        // LAN announcement every 5s.
+        if lan_socket.is_some() && last_announce.elapsed() > Duration::from_secs(5) {
+            last_announce = Instant::now();
+            if let Some(s) = &lan_socket {
+                let payload = format!(
+                    "MCRUSTLAN1|{}|{}|{}",
+                    addr.port(),
+                    engine.config.version.label(),
+                    engine.config.motd
+                );
+                let _ = s.send_to(payload.as_bytes(), "255.255.255.255:25585");
+            }
+        }
+
+        // Read + dispatch per connection.
+        let conn_count = engine.conns.len();
+        for idx in 0..conn_count {
+            engine.pump_reads(idx);
+        }
+        // (messages were handled inside pump_reads)
+
+        engine.tick_simulation();
+        engine.flush_all();
+        engine.sweep_dead();
+
+        // Periodic autosave (every 5 minutes of ticks).
+        if engine.tick > 0 && engine.tick % 6000 == 0 {
+            engine.save_world();
+        }
+        engine.tick += 1;
+    }
+
+    engine.save_world();
+    println!("[server] shut down cleanly after {} ticks", engine.tick);
+    Ok(())
+}
+
+fn load_ops(path: &std::path::Path) -> HashSet<String> {
+    let mut ops = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let name = line.trim().to_lowercase();
+            if !name.is_empty() {
+                ops.insert(name);
+            }
+        }
+    }
+    ops
+}
+
+impl Engine {
+    fn save_path(&self) -> PathBuf {
+        self.config.world_path.join("world.dat")
+    }
+
+    fn save_world(&mut self) {
+        match self.world.save(&self.save_path()) {
+            Ok(()) => println!("[server] world saved ({} edits)", self.world.diffs.len()),
+            Err(e) => eprintln!("[server] save failed: {e}"),
+        }
+    }
+
+    fn handle_console(&mut self, raw: &str) -> bool {
+        let line = raw.trim();
+        if line.is_empty() {
+            return false;
+        }
+        let mut parts = line.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        match cmd {
+            "stop" | "exit" | "quit" => return true,
+            "save" => self.save_world(),
+            "list" => {
+                let names: Vec<String> = self.players.values().map(|p| p.username.clone()).collect();
+                println!("[server] {} player(s): {}", names.len(), names.join(", "));
+            }
+            "seed" => println!("[server] seed = {}", self.world.seed),
+            "say" => self.broadcast_system(&format!("[Server] {rest}")),
+            "gamemode" => {
+                let mut it = rest.split_whitespace();
+                if let (Some(who), Some(mode_s)) = (it.next(), it.next()) {
+                    if let Some(mode) = GameMode::parse(mode_s) {
+                        if self.set_gamemode_by_name(who, mode) {
+                            println!("[server] {who} -> {}", mode.label());
+                        } else {
+                            println!("[server] no player named {who}");
+                        }
+                    } else {
+                        println!("[server] unknown gamemode {mode_s}");
+                    }
+                }
+            }
+            "kick" => {
+                let mut it = rest.split_whitespace();
+                if let Some(who) = it.next() {
+                    let reason = it.collect::<Vec<_>>().join(" ");
+                    if let Some(p) = self.players.values().find(|p| p.username.eq_ignore_ascii_case(who)).map(|p| p.id) {
+                        self.kick(p, if reason.is_empty() { "Kicked by console" } else { &reason });
+                    }
+                }
+            }
+            "time" => {
+                if let Ok(t) = rest.trim().parse::<u32>() {
+                    self.time_of_day = t % 24000;
+                    self.broadcast(ServerMessage::TimeSync { time: self.time_of_day });
+                }
+            }
+            _ => println!("[server] unknown command '{cmd}' (try stop/save/list/seed/say/gamemode/kick/time)"),
+        }
+        false
+    }
+
+    fn set_gamemode_by_name(&mut self, name: &str, mode: GameMode) -> bool {
+        let id = self
+            .players
+            .values()
+            .find(|p| p.username.eq_ignore_ascii_case(name))
+            .map(|p| p.id);
+        match id {
+            Some(id) => {
+                self.apply_gamemode(id, mode);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn apply_gamemode(&mut self, player_id: u32, mode: GameMode) {
+        if let Some(p) = self.players.get_mut(&player_id) {
+            p.gamemode = mode;
+            p.flying = mode.can_fly();
+            if mode == GameMode::Creative {
+                p.health = 20.0;
+            }
+        }
+        self.broadcast(ServerMessage::PlayerGamemode {
+            player_id,
+            gamemode: mode.id(),
+        });
+        self.send_to_player(
+            player_id,
+            ServerMessage::System {
+                text: format!("Gamemode set to {}", mode.label()),
+            },
+        );
+    }
+
+    fn send_to_player(&mut self, player_id: u32, msg: ServerMessage) {
+        let payload = protocol::encode_server(&msg);
+        for conn in self.conns.iter_mut() {
+            if conn.player_id == Some(player_id) {
+                conn.outbound.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                conn.outbound.extend_from_slice(&payload);
+            }
+        }
+    }
+
+    fn broadcast(&mut self, msg: ServerMessage) {
+        let payload = protocol::encode_server(&msg);
+        let mut frame = Vec::with_capacity(payload.len() + 4);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        for conn in self.conns.iter_mut() {
+            if conn.player_id.is_some() {
+                conn.outbound.extend_from_slice(&frame);
+            }
+        }
+    }
+
+    fn broadcast_system(&mut self, text: &str) {
+        self.broadcast(ServerMessage::System { text: text.to_string() });
+    }
+
+    fn broadcast_chat(&mut self, sender: &str, text: &str) {
+        self.broadcast(ServerMessage::Chat {
+            sender: sender.to_string(),
+            text: text.to_string(),
+        });
+    }
+
+    fn broadcast_except(&mut self, except_id: u32, msg: ServerMessage) {
+        let payload = protocol::encode_server(&msg);
+        let mut frame = Vec::with_capacity(payload.len() + 4);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        for conn in self.conns.iter_mut() {
+            if let Some(pid) = conn.player_id {
+                if pid != except_id {
+                    conn.outbound.extend_from_slice(&frame);
+                }
+            }
+        }
+    }
+
+    fn kick(&mut self, player_id: u32, reason: &str) {
+        self.send_to_player(player_id, ServerMessage::Kick { reason: reason.to_string() });
+        for conn in self.conns.iter_mut() {
+            if conn.player_id == Some(player_id) {
+                conn.closing_after_flush = true;
+            }
+        }
+    }
+
+    fn register_violation(&mut self, player_id: u32) -> bool {
+        // returns true if the player should be kicked now
+        let now = Instant::now();
+        let kick = if let Some(p) = self.players.get_mut(&player_id) {
+            p.violations.retain(|t| now.duration_since(*t) < Duration::from_millis(anticheat::VIOLATION_WINDOW_MS));
+            p.violations.push(now);
+            p.violations.len() as u32 > anticheat::MAX_VIOLATIONS
+        } else {
+            false
+        };
+        if kick {
+            let name = self.players.get(&player_id).map(|p| p.username.clone()).unwrap_or_default();
+            self.broadcast_system(&format!("{name} was kicked (anti-cheat: movement mismatch)"));
+            self.kick(player_id, "Anti-cheat: movement mismatch");
+        }
+        kick
+    }
+
+    fn pump_reads(&mut self, idx: usize) {
+        let mut read_buf = [0u8; 65536];
+        let mut to_disconnect = false;
+        loop {
+            // Read available bytes without holding a borrow of self.
+            let n = {
+                let conn = &mut self.conns[idx];
+                match conn.stream.read(&mut read_buf) {
+                    Ok(0) => {
+                        to_disconnect = true;
+                        0
+                    }
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => 0,
+                    Err(_) => {
+                        to_disconnect = true;
+                        0
+                    }
+                }
+            };
+            if n > 0 {
+                self.conns[idx].inbound.extend_from_slice(&read_buf[..n]);
+                if n < read_buf.len() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Parse complete frames.
+        let mut messages: Vec<ClientMessage> = Vec::new();
+        {
+            let inbound = &mut self.conns[idx].inbound;
+            loop {
+                if inbound.len() < 4 {
+                    break;
+                }
+                let len = u32::from_le_bytes(inbound[0..4].try_into().unwrap()) as usize;
+                if len > protocol::MAX_FRAME {
+                    to_disconnect = true;
+                    break;
+                }
+                if inbound.len() < 4 + len {
+                    break;
+                }
+                let payload: Vec<u8> = inbound.drain(..4 + len).collect();
+                match protocol::decode_client(&payload[4..]) {
+                    Ok(m) => messages.push(m),
+                    Err(e) => {
+                        eprintln!("[server] bad packet from conn {idx}: {e}");
+                        to_disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for msg in messages {
+            self.handle_client_message(idx, msg);
+            if self.conns[idx].dead {
+                break;
+            }
+        }
+        if to_disconnect {
+            self.conns[idx].dead = true;
+        }
+    }
+
+    fn handle_client_message(&mut self, idx: usize, msg: ClientMessage) {
+        match msg {
+            ClientMessage::Hello { username, version, skin_png } => {
+                self.handle_hello(idx, &username, version, skin_png);
+            }
+            ClientMessage::MoveInput {
+                forward,
+                strafe,
+                jump,
+                sneak,
+                sprint,
+                fly_up,
+                fly_down,
+                fly_toggle,
+                yaw,
+                pitch,
+                client_pos,
+                ..
+            } => {
+                let pid = self.conns[idx].player_id;
+                if let Some(pid) = pid {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.intent = MoveIntent {
+                            forward: anticheat::clamp_input(forward),
+                            strafe: anticheat::clamp_input(strafe),
+                            jump,
+                            sneak,
+                            sprint,
+                            fly_up,
+                            fly_down,
+                            fly_toggle,
+                            yaw: if yaw.is_finite() { yaw } else { 0.0 },
+                            pitch: if pitch.is_finite() { pitch } else { 0.0 },
+                        };
+                        p.last_client_pos = client_pos;
+                    }
+                }
+            }
+            ClientMessage::StartMining { pos } => {
+                let pid = self.conns[idx].player_id;
+                if let Some(pid) = pid {
+                    self.handle_start_mining(pid, pos);
+                }
+            }
+            ClientMessage::FinishMining { pos, face } => {
+                let pid = self.conns[idx].player_id;
+                if let Some(pid) = pid {
+                    self.handle_finish_mining(pid, pos, face);
+                }
+            }
+            ClientMessage::PlaceBlock { pos, face, block_id } => {
+                let pid = self.conns[idx].player_id;
+                if let Some(pid) = pid {
+                    self.handle_place(pid, pos, face, block_id);
+                }
+            }
+            ClientMessage::SelectSlot { slot } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.inventory.select((slot as usize).min(8));
+                    }
+                }
+            }
+            ClientMessage::Chat { text } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_chat(pid, &text);
+                }
+            }
+            ClientMessage::Respawn => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.handle_respawn(pid);
+                }
+            }
+            ClientMessage::SetGamemode { mode } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    let allowed = self.players.get(&pid).map(|p| p.op).unwrap_or(false);
+                    if allowed {
+                        if let Some(m) = GameMode::from_id(mode) {
+                            self.apply_gamemode(pid, m);
+                        }
+                    } else {
+                        self.send_to_player(pid, ServerMessage::System { text: "Only operators can change gamemode.".into() });
+                    }
+                }
+            }
+            ClientMessage::Ping { seq } => {
+                if let Some(pid) = self.conns[idx].player_id {
+                    self.send_to_player(pid, ServerMessage::Pong { seq });
+                }
+            }
+        }
+    }
+
+    fn handle_hello(&mut self, idx: usize, username: &str, version: TargetVersion, skin_png: Vec<u8>) {
+        let name: String = username
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .take(16)
+            .collect();
+        let name = if name.len() < 3 { format!("Player{}", self.next_id) } else { name };
+
+        if self.players.len() >= self.config.max_players {
+            // kick politely
+            let msg = ServerMessage::Kick { reason: "Server full".into() };
+            let payload = protocol::encode_server(&msg);
+            let conn = &mut self.conns[idx];
+            conn.outbound.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            conn.outbound.extend_from_slice(&payload);
+            conn.closing_after_flush = true;
+            return;
+        }
+        if self.players.values().any(|p| p.username.eq_ignore_ascii_case(&name)) {
+            self.send_conn(idx, ServerMessage::Kick { reason: "Name already online".into() });
+            self.conns[idx].closing_after_flush = true;
+            return;
+        }
+
+        let player_id = self.next_id;
+        self.next_id += 1;
+        let spawn = self.world.spawn_point();
+        let inventory = if self.config.gamemode == GameMode::Creative {
+            Inventory::creative_default()
+        } else {
+            Inventory::empty()
+        };
+        let is_owner = self.config.owner.as_ref().map(|o| o.eq_ignore_ascii_case(&name)).unwrap_or(false);
+        let is_op = is_owner || self.ops.contains(&name.to_lowercase());
+        let mut body = Body::new(spawn);
+        body.yaw = 0.0;
+
+        let player = Player {
+            id: player_id,
+            username: name.clone(),
+            body,
+            gamemode: self.config.gamemode,
+            health: 20.0,
+            hunger: 20,
+            inventory: inventory.clone(),
+            flying: self.config.gamemode.can_fly(),
+            intent: MoveIntent::idle(0.0, 0.0),
+            last_client_pos: spawn,
+            mining: None,
+            skin_png: skin_png.clone(),
+            op: is_op,
+            dead: false,
+            violations: Vec::new(),
+            chat_limiter: anticheat::RateLimiter::new(6, Duration::from_secs(2)),
+            action_limiter: anticheat::RateLimiter::new(40, Duration::from_secs(1)),
+            sent_chunks: HashSet::new(),
+            last_correction_tick: 0,
+            hunger_acc: 0,
+        };
+        self.players.insert(player_id, player);
+        self.conns[idx].player_id = Some(player_id);
+
+        println!("[server] {name} joined (edition {}, {})", version.label(), if is_op { "operator" } else { "player" });
+
+        // Welcome + existing players to the newcomer.
+        self.send_conn(
+            idx,
+            ServerMessage::Welcome {
+                player_id,
+                seed: self.world.seed,
+                version: self.world.version,
+                gamemode: self.config.gamemode,
+                hardcore: self.config.hardcore,
+                spawn,
+                inventory,
+                motd: self.config.motd.clone(),
+            },
+        );
+        let existing: Vec<ServerMessage> = self
+            .players
+            .values()
+            .filter(|p| p.id != player_id)
+            .map(|p| ServerMessage::PlayerJoined {
+                player_id: p.id,
+                username: p.username.clone(),
+                skin_png: p.skin_png.clone(),
+                pos: p.body.pos,
+                yaw: p.body.yaw,
+            })
+            .collect();
+        for m in existing {
+            self.send_conn(idx, m);
+        }
+        self.broadcast_except(
+            player_id,
+            ServerMessage::PlayerJoined {
+                player_id,
+                username: name.clone(),
+                skin_png,
+                pos: spawn,
+                yaw: 0.0,
+            },
+        );
+        self.broadcast_system(&format!("{name} joined the game"));
+        self.send_to_player(
+            player_id,
+            ServerMessage::System {
+                text: format!("Welcome to {} [{}]", self.config.motd, self.world.version.display()),
+            },
+        );
+    }
+
+    fn send_conn(&mut self, idx: usize, msg: ServerMessage) {
+        let payload = protocol::encode_server(&msg);
+        let conn = &mut self.conns[idx];
+        conn.outbound.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        conn.outbound.extend_from_slice(&payload);
+    }
+
+    fn handle_chat(&mut self, pid: u32, text: &str) {
+        let (username, allowed) = {
+            match self.players.get_mut(&pid) {
+                Some(p) => (p.username.clone(), p.chat_limiter.allow()),
+                None => return,
+            }
+        };
+        if !allowed {
+            self.send_to_player(pid, ServerMessage::System { text: "Slow down!".into() });
+            return;
+        }
+        let text = text.trim().chars().take(protocol::MAX_CHAT_LEN).collect::<String>();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.handle_player_command(pid, cmd);
+            return;
+        }
+        self.broadcast_chat(&username, &text);
+    }
+
+    fn handle_player_command(&mut self, pid: u32, cmd: &str) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let is_op = self.players.get(&pid).map(|p| p.op).unwrap_or(false);
+        match parts.first().copied().unwrap_or("") {
+            "spawn" => {
+                let spawn = self.world.spawn_point();
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.body.pos = spawn;
+                    p.body.vel = Vec3::ZERO;
+                    p.last_client_pos = spawn;
+                }
+                self.send_to_player(pid, ServerMessage::Correction { pos: spawn, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0 });
+            }
+            "gamemode" => {
+                if !is_op {
+                    self.send_to_player(pid, ServerMessage::System { text: "Only operators can use /gamemode.".into() });
+                    return;
+                }
+                if let Some(m) = parts.get(1).and_then(|s| GameMode::parse(s)) {
+                    self.apply_gamemode(pid, m);
+                }
+            }
+            "tp" => {
+                if !is_op {
+                    self.send_to_player(pid, ServerMessage::System { text: "Only operators can teleport.".into() });
+                    return;
+                }
+                if parts.len() >= 4 {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        parts[1].parse::<f32>(),
+                        parts[2].parse::<f32>(),
+                        parts[3].parse::<f32>(),
+                    ) {
+                        let pos = Vec3::new(x, y, z);
+                        if let Some(p) = self.players.get_mut(&pid) {
+                            p.body.pos = pos;
+                            p.body.vel = Vec3::ZERO;
+                            p.last_client_pos = pos;
+                            p.sent_chunks.clear();
+                        }
+                        self.send_to_player(pid, ServerMessage::Correction { pos, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0 });
+                    }
+                }
+            }
+            _ => self.send_to_player(pid, ServerMessage::System { text: format!("Unknown command /{}", parts.first().unwrap_or(&"")) }),
+        }
+    }
+
+    fn handle_respawn(&mut self, pid: u32) {
+        let (hardcore_dead, username) = {
+            match self.players.get(&pid) {
+                Some(p) => (self.config.hardcore && p.dead, p.username.clone()),
+                None => return,
+            }
+        };
+        if hardcore_dead {
+            self.send_to_player(pid, ServerMessage::System { text: "Hardcore: death is permanent. You spectate forever.".into() });
+            return;
+        }
+        let spawn = self.world.spawn_point();
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.body.pos = spawn;
+            p.body.vel = Vec3::ZERO;
+            p.body.fall_distance = 0.0;
+            p.health = 20.0;
+            p.hunger = 20;
+            p.dead = false;
+            p.mining = None;
+            p.last_client_pos = spawn;
+            p.sent_chunks.clear();
+        }
+        self.send_to_player(pid, ServerMessage::Correction { pos: spawn, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0 });
+        self.send_to_player(pid, ServerMessage::PlayerVitals { health: 20.0, hunger: 20 });
+        self.broadcast_system(&format!("{username} respawned"));
+    }
+
+    fn player_eye_and_mode(&self, pid: u32) -> Option<(Vec3, GameMode)> {
+        self.players.get(&pid).map(|p| (p.body.eye(), p.gamemode))
+    }
+
+    fn handle_start_mining(&mut self, pid: u32, pos: BlockPos) {
+        let (eye, mode) = match self.player_eye_and_mode(pid) {
+            Some(v) => v,
+            None => return,
+        };
+        if !mode.can_break() {
+            return;
+        }
+        let id = self.world.get_block(pos);
+        if id == block::AIR || block::is_fluid(id) {
+            return;
+        }
+        let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+        if !anticheat::within_reach(eye, centre, mode) {
+            self.register_violation(pid);
+            return;
+        }
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.mining = Some((pos, self.tick));
+        }
+    }
+
+    fn handle_finish_mining(&mut self, pid: u32, pos: BlockPos, _face: u8) {
+        let (eye, mode, start_tick, allowed) = {
+            match self.players.get_mut(&pid) {
+                Some(p) => (
+                    p.body.eye(),
+                    p.gamemode,
+                    p.mining.filter(|(mp, _)| *mp == pos).map(|(_, t)| t),
+                    p.action_limiter.allow(),
+                ),
+                None => return,
+            }
+        };
+        if !allowed {
+            return;
+        }
+        if !mode.can_break() {
+            return;
+        }
+        let id = self.world.get_block(pos);
+        if id == block::AIR || block::is_fluid(id) {
+            return;
+        }
+        if id == block::BEDROCK && mode == GameMode::Survival {
+            return;
+        }
+        let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+        if !anticheat::within_reach(eye, centre, mode) {
+            self.register_violation(pid);
+            return;
+        }
+        // Line of sight: the first block hit towards the target must
+        // be the target itself.
+        let dir = centre - eye;
+        let hit = physics::raycast(eye, dir, dir.length() + 0.5, |x, y, z| {
+            self.world.get_block(BlockPos::new(x, y, z))
+        });
+        let los_ok = match hit {
+            Some(h) => h.block == pos,
+            None => false,
+        };
+        if !los_ok {
+            return;
+        }
+        // Mining time (survival): the server measured how long the
+        // client actually spent on this block.
+        let required = anticheat::required_mine_ticks(id, mode);
+        if required > 0 {
+            let started = start_tick.unwrap_or_else(|| self.tick.saturating_sub(1));
+            if self.tick.saturating_sub(started) < required as u64 {
+                return; // too fast: reject silently (instabreak cheat)
+            }
+        }
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.mining = None;
+            if mode == GameMode::Survival && id != block::BEDROCK {
+                p.inventory.give(id, 1);
+            }
+        }
+        self.world.set_block(pos, block::AIR);
+        self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
+        if mode == GameMode::Survival {
+            let inv = self.players.get(&pid).map(|p| p.inventory.clone());
+            if let Some(inv) = inv {
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+            }
+        }
+    }
+
+    fn handle_place(&mut self, pid: u32, pos: BlockPos, face: u8, block_id: u16) {
+        let (eye, mode, allowed) = {
+            match self.players.get_mut(&pid) {
+                Some(p) => (p.body.eye(), p.gamemode, p.action_limiter.allow()),
+                None => return,
+            }
+        };
+        if !allowed || !mode.can_place() {
+            return;
+        }
+        if !self.world.version.supports_block(block_id) || block_id == block::AIR {
+            return;
+        }
+        if !(0..6).contains(&(face as usize)) {
+            return;
+        }
+        let existing = self.world.get_block(pos);
+        if existing != block::AIR && !block::is_fluid(existing) {
+            return;
+        }
+        let (dx, dy, dz) = block::FACE_DIRS[face as usize];
+        let support = pos.offset(-dx, -dy, -dz);
+        let support_id = self.world.get_block(support);
+        if support_id == block::AIR || block::is_fluid(support_id) {
+            return;
+        }
+        let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+        if !anticheat::within_reach(eye, centre, mode) {
+            self.register_violation(pid);
+            return;
+        }
+        // LOS to the support block's face.
+        let face_point = Vec3::new(
+            support.x as f32 + 0.5 + dx as f32 * 0.5,
+            support.y as f32 + 0.5 + dy as f32 * 0.5,
+            support.z as f32 + 0.5 + dz as f32 * 0.5,
+        );
+        let dir = face_point - eye;
+        let hit = physics::raycast(eye, dir, dir.length() + 0.6, |x, y, z| {
+            self.world.get_block(BlockPos::new(x, y, z))
+        });
+        if !matches!(hit, Some(h) if h.block == support) {
+            return;
+        }
+        // Intersection with the player's own body?
+        if let Some(p) = self.players.get(&pid) {
+            let feet = p.body.pos;
+            let overlaps = pos.x as f32 + 1.0 > feet.x - 0.3
+                && (pos.x as f32) < feet.x + 0.3
+                && pos.z as f32 + 1.0 > feet.z - 0.3
+                && (pos.z as f32) < feet.z + 0.3
+                && (pos.y as f32 + 1.0) > feet.y
+                && (pos.y as f32) < feet.y + physics::PLAYER_HEIGHT;
+            if overlaps && block::is_solid(block_id) {
+                return;
+            }
+        }
+        if mode == GameMode::Survival {
+            let has = self.players.get(&pid).map(|p| p.inventory.count_of(block_id)).unwrap_or(0);
+            if has == 0 {
+                // Creative-style placement without the item: reject.
+                let inv = self.players.get(&pid).map(|p| p.inventory.clone());
+                if let Some(inv) = inv {
+                    self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+                }
+                return;
+            }
+            if let Some(p) = self.players.get_mut(&pid) {
+                p.inventory.take_one(block_id);
+            }
+        }
+        self.world.set_block(pos, block_id);
+        self.broadcast(ServerMessage::BlockUpdate { pos, block_id });
+        if mode == GameMode::Survival {
+            let inv = self.players.get(&pid).map(|p| p.inventory.clone());
+            if let Some(inv) = inv {
+                self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv });
+            }
+        }
+    }
+
+    fn tick_simulation(&mut self) {
+        let dt = 0.05f32;
+        let ids: Vec<u32> = self.players.keys().copied().collect();
+        let mut moves: Vec<ServerMessage> = Vec::new();
+
+        for pid in ids {
+            // Clone what we need to avoid holding borrows.
+            let (intent, gamemode, was_dead) = {
+                let p = &self.players[&pid];
+                (p.intent, p.gamemode, p.dead)
+            };
+            let mut flying = self.players[&pid].flying;
+            let mut body = self.players[&pid].body;
+            physics::drive_body(&self.world, &mut body, intent, gamemode, &mut flying, dt);
+            if let Some(p) = self.players.get_mut(&pid) {
+                p.body = body;
+                p.flying = flying;
+            }
+
+            // Fall damage + hunger (survival rules only).
+            let mut vitals_changed = false;
+            if gamemode == GameMode::Survival && !was_dead {
+                let fall = self.players[&pid].body.last_landing_fall;
+                if fall > 3.5 {
+                    let dmg = fall - 3.0;
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.health -= dmg;
+                        p.body.last_landing_fall = 0.0;
+                        vitals_changed = true;
+                    }
+                }
+                // Hunger drains while sprinting, slowly otherwise.
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.hunger_acc += 1;
+                    let interval = if intent.sprint && (intent.forward > 0.1) { 140 } else { 900 };
+                    if p.hunger_acc >= interval {
+                        p.hunger_acc = 0;
+                        if p.hunger > 0 {
+                            p.hunger -= 1;
+                            vitals_changed = true;
+                        }
+                    }
+                    if p.hunger == 0 && p.health > 1.0 && p.hunger_acc % 80 == 0 {
+                        p.health -= 0.5;
+                        vitals_changed = true;
+                    }
+                    if p.hunger >= 18 && p.health < 20.0 && p.hunger_acc % 80 == 0 {
+                        p.health = (p.health + 0.5).min(20.0);
+                        vitals_changed = true;
+                    }
+                }
+            }
+
+            // Death handling.
+            let just_died = {
+                let p = &self.players[&pid];
+                !p.dead && p.health <= 0.0 && gamemode.takes_damage()
+            };
+            if just_died {
+                let outcome = death_outcome(gamemode, self.config.hardcore);
+                let username = self.players[&pid].username.clone();
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.health = 0.0;
+                    p.dead = true;
+                    if outcome == minecraft_common::player::DeathOutcome::PermaSpectate {
+                        p.gamemode = GameMode::Spectator;
+                        p.flying = true;
+                    }
+                }
+                self.broadcast(ServerMessage::PlayerGamemode {
+                    player_id: pid,
+                    gamemode: self.players[&pid].gamemode.id(),
+                });
+                self.broadcast_system(&format!(
+                    "{username} died{}",
+                    if self.config.hardcore { " (hardcore: permanent spectator)" } else { "" }
+                ));
+                self.send_to_player(pid, ServerMessage::PlayerVitals { health: 0.0, hunger: 0 });
+                vitals_changed = false;
+            } else if vitals_changed {
+                let (h, hu) = {
+                    let p = &self.players[&pid];
+                    (p.health, p.hunger)
+                };
+                self.send_to_player(pid, ServerMessage::PlayerVitals { health: h, hunger: hu });
+            }
+
+            // Movement mismatch detection (anti-cheat).
+            {
+                let (server_pos, client_pos, last_corr) = {
+                    let p = &self.players[&pid];
+                    (p.body.pos, p.last_client_pos, p.last_correction_tick)
+                };
+                let mismatch = anticheat::movement_mismatch(client_pos, server_pos);
+                if mismatch > anticheat::MOVEMENT_TOLERANCE
+                    && self.tick.saturating_sub(last_corr) > 4
+                    && !just_died
+                {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.last_correction_tick = self.tick;
+                        p.last_client_pos = server_pos;
+                    }
+                    let body = self.players[&pid].body;
+                    self.send_to_player(
+                        pid,
+                        ServerMessage::Correction {
+                            pos: body.pos,
+                            vel: body.vel,
+                            yaw: body.yaw,
+                            pitch: body.pitch,
+                        },
+                    );
+                    self.register_violation(pid);
+                }
+            }
+
+            // Broadcast this player's authoritative state.
+            {
+                let p = &self.players[&pid];
+                moves.push(ServerMessage::PlayerMoved {
+                    player_id: pid,
+                    pos: p.body.pos,
+                    yaw: p.body.yaw,
+                    pitch: p.body.pitch,
+                    gamemode: p.gamemode.id(),
+                    sneaking: p.intent.sneak,
+                    on_ground: p.body.on_ground,
+                });
+            }
+        }
+
+        for m in moves {
+            self.broadcast(m);
+        }
+
+        self.time_of_day = (self.time_of_day + 1) % 24000;
+        if self.tick % 20 == 0 {
+            self.broadcast(ServerMessage::TimeSync { time: self.time_of_day });
+        }
+
+        // Chunk streaming per player.
+        let radius = self.config.view_distance;
+        let pids: Vec<u32> = self.players.keys().copied().collect();
+        for pid in pids {
+            let body_pos = self.players[&pid].body.pos;
+            let pcx = (body_pos.x.floor() as i32).div_euclid(16);
+            let pcz = (body_pos.z.floor() as i32).div_euclid(16);
+            let mut to_send: Vec<(i32, i32)> = Vec::new();
+            let mut to_unload: Vec<(i32, i32)> = Vec::new();
+            {
+                let sent = &self.players[&pid].sent_chunks;
+                for dx in -radius..=radius {
+                    for dz in -radius..=radius {
+                        let key = (pcx + dx, pcz + dz);
+                        if !sent.contains(&key) {
+                            to_send.push(key);
+                        }
+                    }
+                }
+                for key in self.players[&pid].sent_chunks.iter() {
+                    if (key.0 - pcx).abs() > radius + 2 || (key.1 - pcz).abs() > radius + 2 {
+                        to_unload.push(*key);
+                    }
+                }
+            }
+            // Bound work per tick to keep 20 TPS on weak machines.
+            to_send.truncate(8);
+            for (cx, cz) in to_send {
+                let data = self.world.serialize_chunk(cx, cz);
+                self.send_to_player(pid, ServerMessage::ChunkData { cx, cz, data });
+                self.players.get_mut(&pid).unwrap().sent_chunks.insert((cx, cz));
+            }
+            for (cx, cz) in to_unload {
+                self.send_to_player(pid, ServerMessage::ChunkUnload { cx, cz });
+                self.players.get_mut(&pid).unwrap().sent_chunks.remove(&(cx, cz));
+            }
+        }
+    }
+
+    fn flush_all(&mut self) {
+        for conn in self.conns.iter_mut() {
+            if conn.outbound.is_empty() {
+                continue;
+            }
+            match conn.stream.write(&conn.outbound) {
+                Ok(0) => {}
+                Ok(n) => {
+                    conn.outbound.drain(..n);
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    conn.dead = true;
+                }
+            }
+        }
+    }
+
+    fn sweep_dead(&mut self) {
+        // Disconnect players whose connection died or is closing.
+        let mut dead_players: Vec<u32> = Vec::new();
+        for conn in self.conns.iter_mut() {
+            let finished_flush = conn.closing_after_flush && conn.outbound.is_empty();
+            if conn.dead || finished_flush {
+                if let Some(pid) = conn.player_id.take() {
+                    dead_players.push(pid);
+                }
+            }
+        }
+        for pid in &dead_players {
+            if let Some(p) = self.players.remove(pid) {
+                println!("[server] {} disconnected", p.username);
+                self.broadcast_except(
+                    *pid,
+                    ServerMessage::PlayerLeft { player_id: *pid },
+                );
+                self.broadcast_system(&format!("{} left the game", p.username));
+            }
+        }
+        self.conns.retain(|c| {
+            !(c.dead || (c.closing_after_flush && c.outbound.is_empty()))
+        });
+    }
+}

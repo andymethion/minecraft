@@ -1,0 +1,268 @@
+//! Block registry.
+//!
+//! Internal IDs are stable `u16`s shared by client and server. Each entry
+//! also carries its modern namespaced name (`minecraft:stone`), its
+//! display name, and (where it existed then) the numeric ID used by
+//! Minecraft 1.8.9. Blocks introduced after 1.8.9 are flagged
+//! `modern_only` and are rejected by 1.8.9 worlds.
+
+pub const AIR: u16 = 0;
+pub const STONE: u16 = 1;
+pub const GRASS_BLOCK: u16 = 2;
+pub const DIRT: u16 = 3;
+pub const COBBLESTONE: u16 = 4;
+pub const PLANKS: u16 = 5;
+pub const LOG: u16 = 6;
+pub const LEAVES: u16 = 7;
+pub const SAND: u16 = 8;
+pub const GRAVEL: u16 = 9;
+pub const GLASS: u16 = 10;
+pub const WATER: u16 = 11;
+pub const LAVA: u16 = 12;
+pub const BEDROCK: u16 = 13;
+pub const BRICKS: u16 = 14;
+pub const SNOW_BLOCK: u16 = 15;
+pub const ICE: u16 = 16;
+pub const PACKED_ICE: u16 = 17;
+pub const SANDSTONE: u16 = 18;
+pub const STONE_BRICKS: u16 = 19;
+pub const OBSIDIAN: u16 = 20;
+pub const GLOWSTONE: u16 = 21;
+pub const CRAFTING_TABLE: u16 = 22;
+pub const FURNACE: u16 = 23;
+pub const CHEST: u16 = 24;
+pub const TNT: u16 = 25;
+pub const DIAMOND_ORE: u16 = 26;
+pub const IRON_ORE: u16 = 27;
+pub const COAL_ORE: u16 = 28;
+pub const GOLD_ORE: u16 = 29;
+pub const DEEPSLATE: u16 = 30;
+pub const CLAY: u16 = 31;
+// --- 26.4 "Deep Freeze" additions ---
+pub const BRITTLE_ICE: u16 = 32;
+pub const CALCITE: u16 = 33;
+pub const POLISHED_CALCITE: u16 = 34;
+pub const CHISELED_PACKED_ICE: u16 = 35;
+pub const PACKED_ICE_BRICKS: u16 = 36;
+pub const SNOW_BRICKS: u16 = 37;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BlockDef {
+    pub id: u16,
+    /// Modern namespaced name, e.g. `minecraft:grass_block`.
+    pub name: &'static str,
+    pub display: &'static str,
+    /// Fully opaque cube: culls the neighbouring face entirely.
+    pub opaque: bool,
+    /// Has a collision box (water/lava do not).
+    pub solid: bool,
+    pub fluid: bool,
+    /// Approximate seconds to break by hand (survival). 0 = instant.
+    pub hardness: f32,
+    /// Numeric ID in the 1.8.9 registry, if the block existed then.
+    pub legacy_id: Option<u16>,
+    /// Exists only in modern editions (1.8.9+ content included).
+    pub modern_only: bool,
+    pub tile_top: &'static str,
+    pub tile_bottom: &'static str,
+    pub tile_side: &'static str,
+}
+
+const fn d(
+    id: u16,
+    name: &'static str,
+    display: &'static str,
+    opaque: bool,
+    solid: bool,
+    fluid: bool,
+    hardness: f32,
+    legacy_id: Option<u16>,
+    modern_only: bool,
+    tile_top: &'static str,
+    tile_bottom: &'static str,
+    tile_side: &'static str,
+) -> BlockDef {
+    BlockDef {
+        id,
+        name,
+        display,
+        opaque,
+        solid,
+        fluid,
+        hardness,
+        legacy_id,
+        modern_only,
+        tile_top,
+        tile_bottom,
+        tile_side,
+    }
+}
+
+pub const DEFS: &[BlockDef] = &[
+    d(AIR, "minecraft:air", "Air", false, false, false, 0.0, Some(0), false, "missing", "missing", "missing"),
+    d(STONE, "minecraft:stone", "Stone", true, true, false, 1.6, Some(1), false, "stone", "stone", "stone"),
+    d(GRASS_BLOCK, "minecraft:grass_block", "Grass Block", true, true, false, 0.55, Some(2), false, "grass_top", "dirt", "grass_side"),
+    d(DIRT, "minecraft:dirt", "Dirt", true, true, false, 0.5, Some(3), false, "dirt", "dirt", "dirt"),
+    d(COBBLESTONE, "minecraft:cobblestone", "Cobblestone", true, true, false, 1.8, Some(4), false, "cobblestone", "cobblestone", "cobblestone"),
+    d(PLANKS, "minecraft:oak_planks", "Oak Planks", true, true, false, 1.1, Some(5), false, "planks", "planks", "planks"),
+    d(LOG, "minecraft:oak_log", "Oak Log", true, true, false, 1.1, Some(17), false, "log_top", "log_top", "log_side"),
+    d(LEAVES, "minecraft:oak_leaves", "Oak Leaves", false, true, false, 0.25, Some(18), false, "leaves", "leaves", "leaves"),
+    d(SAND, "minecraft:sand", "Sand", true, true, false, 0.5, Some(12), false, "sand", "sand", "sand"),
+    d(GRAVEL, "minecraft:gravel", "Gravel", true, true, false, 0.55, Some(13), false, "gravel", "gravel", "gravel"),
+    d(GLASS, "minecraft:glass", "Glass", false, true, false, 0.3, Some(20), false, "glass", "glass", "glass"),
+    d(WATER, "minecraft:water", "Water", false, false, true, 100.0, Some(9), false, "water", "water", "water"),
+    d(LAVA, "minecraft:lava", "Lava", false, false, true, 100.0, Some(11), false, "lava", "lava", "lava"),
+    d(BEDROCK, "minecraft:bedrock", "Bedrock", true, true, false, 8.0, Some(7), false, "bedrock", "bedrock", "bedrock"),
+    d(BRICKS, "minecraft:bricks", "Bricks", true, true, false, 1.8, Some(45), false, "bricks", "bricks", "bricks"),
+    d(SNOW_BLOCK, "minecraft:snow_block", "Snow Block", true, true, false, 0.45, Some(80), false, "snow", "snow", "snow"),
+    d(ICE, "minecraft:ice", "Ice", false, true, false, 0.5, Some(79), false, "ice", "ice", "ice"),
+    d(PACKED_ICE, "minecraft:packed_ice", "Packed Ice", true, true, false, 0.9, Some(174), true, "packed_ice", "packed_ice", "packed_ice"),
+    d(SANDSTONE, "minecraft:sandstone", "Sandstone", true, true, false, 0.9, Some(24), false, "sandstone", "sandstone", "sandstone"),
+    d(STONE_BRICKS, "minecraft:stone_bricks", "Stone Bricks", true, true, false, 1.8, Some(98), false, "stone_bricks", "stone_bricks", "stone_bricks"),
+    d(OBSIDIAN, "minecraft:obsidian", "Obsidian", true, true, false, 8.0, Some(49), false, "obsidian", "obsidian", "obsidian"),
+    d(GLOWSTONE, "minecraft:glowstone", "Glowstone", true, true, false, 0.45, Some(89), false, "glowstone", "glowstone", "glowstone"),
+    d(CRAFTING_TABLE, "minecraft:crafting_table", "Crafting Table", true, true, false, 1.1, Some(58), false, "crafting_top", "planks", "crafting_side"),
+    d(FURNACE, "minecraft:furnace", "Furnace", true, true, false, 1.8, Some(61), false, "stone_bricks", "stone_bricks", "furnace"),
+    d(CHEST, "minecraft:chest", "Chest", false, true, false, 1.1, Some(54), false, "planks_dark", "planks_dark", "chest"),
+    d(TNT, "minecraft:tnt", "TNT", true, true, false, 0.0, Some(46), false, "tnt_top", "tnt_bottom", "tnt_side"),
+    d(DIAMOND_ORE, "minecraft:diamond_ore", "Diamond Ore", true, true, false, 3.2, Some(56), false, "diamond_ore", "diamond_ore", "diamond_ore"),
+    d(IRON_ORE, "minecraft:iron_ore", "Iron Ore", true, true, false, 2.4, Some(15), false, "iron_ore", "iron_ore", "iron_ore"),
+    d(COAL_ORE, "minecraft:coal_ore", "Coal Ore", true, true, false, 2.4, Some(16), false, "coal_ore", "coal_ore", "coal_ore"),
+    d(GOLD_ORE, "minecraft:gold_ore", "Gold Ore", true, true, false, 2.4, Some(14), false, "gold_ore", "gold_ore", "gold_ore"),
+    d(DEEPSLATE, "minecraft:deepslate", "Deepslate", true, true, false, 2.4, Some(1), true, "deepslate", "deepslate", "deepslate"),
+    d(CLAY, "minecraft:clay", "Clay", true, true, false, 0.55, Some(82), false, "clay", "clay", "clay"),
+    // 26.4 "Deep Freeze" blocks -------------------------------------------
+    d(BRITTLE_ICE, "minecraft:brittle_ice", "Brittle Ice", false, true, false, 0.3, None, true, "brittle_ice", "brittle_ice", "brittle_ice"),
+    d(CALCITE, "minecraft:calcite", "Calcite", true, true, false, 0.9, None, true, "calcite", "calcite", "calcite"),
+    d(POLISHED_CALCITE, "minecraft:polished_calcite", "Polished Calcite", true, true, false, 1.2, None, true, "polished_calcite", "polished_calcite", "polished_calcite"),
+    d(CHISELED_PACKED_ICE, "minecraft:chiseled_packed_ice", "Chiseled Packed Ice", true, true, false, 0.9, None, true, "chiseled_packed_ice", "chiseled_packed_ice", "chiseled_packed_ice"),
+    d(PACKED_ICE_BRICKS, "minecraft:packed_ice_bricks", "Packed Ice Bricks", true, true, false, 0.9, None, true, "packed_ice_bricks", "packed_ice_bricks", "packed_ice_bricks"),
+    d(SNOW_BRICKS, "minecraft:snow_bricks", "Snow Bricks", true, true, false, 0.9, None, true, "snow_bricks", "snow_bricks", "snow_bricks"),
+];
+
+pub fn def(id: u16) -> Option<&'static BlockDef> {
+    DEFS.iter().find(|d| d.id == id)
+}
+
+pub fn is_air(id: u16) -> bool {
+    id == AIR
+}
+
+pub fn is_opaque(id: u16) -> bool {
+    def(id).map(|d| d.opaque).unwrap_or(true)
+}
+
+pub fn is_solid(id: u16) -> bool {
+    def(id).map(|d| d.solid).unwrap_or(false)
+}
+
+pub fn is_fluid(id: u16) -> bool {
+    def(id).map(|d| d.fluid).unwrap_or(false)
+}
+
+/// Seconds to break by hand in survival (tools speed this up later).
+pub fn hardness(id: u16) -> f32 {
+    def(id).map(|d| d.hardness).unwrap_or(1.0)
+}
+
+pub fn by_name(name: &str) -> Option<u16> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    DEFS.iter()
+        .find(|d| {
+            d.name == name
+                || d.name.strip_prefix("minecraft:").unwrap_or(d.name) == bare
+        })
+        .map(|d| d.id)
+}
+
+/// All distinct texture-tile names used by the registry, stable order.
+pub fn tile_names() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for d in DEFS {
+        for t in [d.tile_top, d.tile_bottom, d.tile_side] {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// Face indices used across meshing/physics: 0 down, 1 up, 2 north,
+/// 3 south, 4 west, 5 east.
+pub const FACE_DOWN: usize = 0;
+pub const FACE_UP: usize = 1;
+pub const FACE_NORTH: usize = 2;
+pub const FACE_SOUTH: usize = 3;
+pub const FACE_WEST: usize = 4;
+pub const FACE_EAST: usize = 5;
+
+pub const FACE_DIRS: [(i32, i32, i32); 6] = [
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    (-1, 0, 0),
+    (1, 0, 0),
+];
+
+pub fn tile_for_face(def: &BlockDef, face: usize) -> &'static str {
+    match face {
+        FACE_UP => def.tile_top,
+        FACE_DOWN => def.tile_bottom,
+        _ => def.tile_side,
+    }
+}
+
+/// Blocks offered in the creative hotbar/palette, in display order.
+pub const CREATIVE_PALETTE: &[u16] = &[
+    STONE,
+    GRASS_BLOCK,
+    DIRT,
+    COBBLESTONE,
+    PLANKS,
+    LOG,
+    LEAVES,
+    SAND,
+    GLASS,
+    BRICKS,
+    STONE_BRICKS,
+    GLOWSTONE,
+    CRAFTING_TABLE,
+    FURNACE,
+    CHEST,
+    TNT,
+    SNOW_BLOCK,
+    ICE,
+    OBSIDIAN,
+    WATER,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_sane() {
+        assert!(def(AIR).is_some());
+        assert!(def(9999).is_none());
+        assert!(!is_solid(WATER));
+        assert!(is_solid(STONE));
+        assert!(is_opaque(STONE));
+        assert!(!is_opaque(GLASS));
+        assert_eq!(by_name("minecraft:grass_block"), Some(GRASS_BLOCK));
+        assert_eq!(by_name("stone"), Some(STONE));
+        assert_eq!(by_name("minecraft:brittle_ice"), Some(BRITTLE_ICE));
+        for d in DEFS {
+            assert!(d.id != 0 || d.name == "minecraft:air");
+        }
+    }
+
+    #[test]
+    fn tiles_unique_and_bounded_by_atlas() {
+        let tiles = tile_names();
+        assert!(tiles.len() <= 64, "atlas is 8x8 tiles, got {}", tiles.len());
+        assert!(tiles.contains(&"grass_top"));
+        assert!(tiles.contains(&"brittle_ice"));
+    }
+}

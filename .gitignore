@@ -1,0 +1,8 @@
+/target
+/world
+/worlds
+*.log
+# User-supplied packs/skins stay local
+/resourcepacks/*.zip
+/resourcepacks/*/
+!/resourcepacks/.gitkeep
