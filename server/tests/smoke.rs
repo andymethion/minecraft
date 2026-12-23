@@ -697,18 +697,276 @@ fn server_handshake_and_chunks() {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !back && std::time::Instant::now() < deadline {
             match read_frame(&mut stream) {
-                Ok(Some(frame)) => {
-                    if let ServerMessage::DimensionChange { dimension } =
-                        decode_server(&frame).unwrap()
-                    {
+                Ok(Some(frame)) => match decode_server(&frame).unwrap() {
+                    ServerMessage::DimensionChange { dimension } => {
                         back = dimension == 0;
                     }
-                }
+                    ServerMessage::Correction { pos, .. } => {
+                        my_pos = pos;
+                    }
+                    _ => {}
+                },
                 Ok(None) => panic!("server closed awaiting return"),
                 Err(_) => {}
             }
         }
         assert!(back, "player did not return to the Overworld");
+
+        // ---- End portal: flatten 5x5, eyed ring, travel to the
+        // End, arena checks, return. ----
+        const END_RING: [(i32, i32); 12] = [
+            (-1, -2), (0, -2), (1, -2),
+            (-2, -1), (-2, 0), (-2, 1),
+            (-1, 2), (0, 2), (1, 2),
+            (2, -1), (2, 0), (2, 1),
+        ];
+        let feet = BlockPos::new(
+            my_pos.x.floor() as i32,
+            my_pos.y.floor() as i32,
+            my_pos.z.floor() as i32,
+        );
+        let mut end_built: Option<(i32, i32, i32)> = None;
+        'end_rows: for (ox, oz) in [(3, 0), (0, 3), (-3, 0), (0, -3), (4, 0), (0, 4), (3, 3), (-3, -3)] {
+            let cx0 = feet.x + ox;
+            let cz0 = feet.z + oz;
+            {
+                let target = minecraft_common::Vec3::new(
+                    cx0 as f32 + 2.5,
+                    (feet.y + 1) as f32,
+                    cz0 as f32 + 2.5,
+                );
+                let tp = encode_client(&ClientMessage::Chat {
+                    text: format!("/tp {} {} {}", target.x, target.y, target.z),
+                });
+                write_frame(&mut stream, &tp).unwrap();
+                stream.flush().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    match read_frame(&mut stream) {
+                        Ok(Some(frame)) => {
+                            if let ServerMessage::Correction { pos, .. } =
+                                decode_server(&frame).unwrap()
+                            {
+                                my_pos = pos;
+                                if pos.distance(target) < 0.01 {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => panic!("server closed during end tp"),
+                        Err(_) => {}
+                    }
+                }
+                send_idle(&mut stream, my_pos);
+            }
+            let mut heights_ok = true;
+            // Far columns first: rays to far depressions must not
+            // cross already-filled near platform tops.
+            let mut cols: Vec<(i32, i32)> = (0..5)
+                .flat_map(|dx| (0..5).map(move |dz| (dx, dz)))
+                .collect();
+            cols.sort_by_key(|(dx, dz)| {
+                std::cmp::Reverse((dx - 2) * (dx - 2) + (dz - 2) * (dz - 2))
+            });
+            for (dx, dz) in cols {
+                let h = minecraft_common::worldgen::terrain_height(4242, cx0 + dx, cz0 + dz);
+                for y in (h + 1).max(feet.y)..=(feet.y + 2) {
+                    let _ = break_block(
+                        &mut stream,
+                        my_pos,
+                        BlockPos::new(cx0 + dx, y, cz0 + dz),
+                    );
+                }
+                for y in (h + 1)..feet.y {
+                    let _ = try_place_f(
+                        &mut stream,
+                        my_pos,
+                        BlockPos::new(cx0 + dx, y, cz0 + dz),
+                        1,
+                        b::STONE,
+                        b::STONE,
+                    );
+                }
+            }
+            let ecx = cx0 + 2;
+            let ecz = cz0 + 2;
+            // Far side first so near frames cannot block the
+            // line of sight to far supports.
+            let mut ring_order: Vec<(i32, i32)> = END_RING.to_vec();
+            ring_order.sort_by_key(|(ox, oz)| std::cmp::Reverse((*oz, ox.abs())));
+            for (rx, rz) in ring_order {
+                if try_place_f(
+                    &mut stream,
+                    my_pos,
+                    BlockPos::new(ecx + rx, feet.y, ecz + rz),
+                    1,
+                    b::END_PORTAL_FRAME,
+                    b::END_PORTAL_FRAME,
+                ) != Some(b::END_PORTAL_FRAME)
+                {
+                    continue 'end_rows;
+                }
+            }
+            end_built = Some((ecx, feet.y, ecz));
+            break;
+        }
+        let (ecx, ecy, ecz) = end_built.expect("could not build an end portal frame near spawn");
+
+        // Eyes on all twelve frames (creative exception), then the
+        // interior should fill with portal blocks.
+        send_idle(&mut stream, my_pos);
+        for (rx, rz) in END_RING {
+            let msg = encode_client(&ClientMessage::InteractBlock {
+                pos: BlockPos::new(ecx + rx, ecy, ecz + rz),
+            });
+            write_frame(&mut stream, &msg).unwrap();
+        }
+        stream.flush().unwrap();
+        let mut saw_eye_frame = false;
+        let mut end_lit = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !end_lit && std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::BlockUpdate { pos, block_id } = decode_server(&frame).unwrap() {
+                if block_id == b::END_PORTAL_FRAME_EYE {
+                    saw_eye_frame = true;
+                }
+                if pos == BlockPos::new(ecx, ecy, ecz) && block_id == b::END_PORTAL {
+                    end_lit = true;
+                }
+            }
+        }
+        assert!(saw_eye_frame, "no frame gained an eye");
+        assert!(end_lit, "end portal did not ignite");
+
+        // Step in: travel to the End platform.
+        let tp = encode_client(&ClientMessage::Chat {
+            text: format!("/tp {} {} {}", ecx, ecy, ecz),
+        });
+        write_frame(&mut stream, &tp).unwrap();
+        stream.flush().unwrap();
+        let mut to_end = false;
+        let mut arrival = minecraft_common::Vec3::ZERO;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !to_end && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => match decode_server(&frame).unwrap() {
+                    ServerMessage::DimensionChange { dimension } => {
+                        to_end = dimension == 1;
+                    }
+                    ServerMessage::Correction { pos, .. } => {
+                        arrival = pos;
+                    }
+                    _ => {}
+                },
+                Ok(None) => panic!("server closed before end travel"),
+                Err(_) => {}
+            }
+        }
+        assert!(to_end, "player did not travel to the End");
+        // The destination Correction follows DimensionChange in
+        // the same flush; drain briefly to capture it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while arrival.x <= 90.0 && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => {
+                    if let ServerMessage::Correction { pos, .. } = decode_server(&frame).unwrap() {
+                        arrival = pos;
+                    }
+                }
+                Ok(None) => panic!("server closed awaiting arrival correction"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            arrival.x > 90.0 && arrival.z.abs() < 5.0,
+            "arrival should be on the end platform, got {arrival:?}"
+        );
+
+        // End chunks stream in; scan for end stone + obsidian.
+        fn chunk_has(data: &[u8], want: u16) -> bool {
+            match minecraft_common::world::Chunk::deserialize(data) {
+                Ok(chunk) => chunk
+                    .sections
+                    .iter()
+                    .flatten()
+                    .any(|s| s.data.contains(&want)),
+                Err(_) => false,
+            }
+        }
+        let mut saw_end_stone = false;
+        let mut saw_obsidian = false;
+        let mut saw_dragon = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !(saw_end_stone && saw_obsidian) && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => match decode_server(&frame).unwrap() {
+                    ServerMessage::ChunkData { data, .. } => {
+                        saw_end_stone |= chunk_has(&data, b::END_STONE);
+                        saw_obsidian |= chunk_has(&data, b::OBSIDIAN);
+                    }
+                    ServerMessage::EntitySpawn { kind, .. } => {
+                        if kind == 7 {
+                            saw_dragon = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(None) => panic!("server closed in the End"),
+                Err(_) => {}
+            }
+        }
+        assert!(saw_end_stone, "no end stone in streamed End chunks");
+        assert!(saw_obsidian, "no obsidian platform in streamed End chunks");
+
+        // Arena centre: return fountain + dragon spawn.
+        let tp = encode_client(&ClientMessage::Chat {
+            text: "/tp 0 61 0".to_string(),
+        });
+        write_frame(&mut stream, &tp).unwrap();
+        stream.flush().unwrap();
+        let mut saw_fountain = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !(saw_fountain && saw_dragon) && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => match decode_server(&frame).unwrap() {
+                    ServerMessage::ChunkData { data, .. } => {
+                        if chunk_has(&data, b::END_PORTAL) && chunk_has(&data, b::BEDROCK) {
+                            saw_fountain = true;
+                        }
+                    }
+                    ServerMessage::EntitySpawn { kind, .. } => {
+                        if kind == 7 {
+                            saw_dragon = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(None) => panic!("server closed in arena"),
+                Err(_) => {}
+            }
+        }
+        assert!(saw_fountain, "return fountain chunk never streamed");
+        assert!(saw_dragon, "dragon entity never spawned for the player");
+
+        // Standing in the return portal brings us back.
+        let mut back_overworld = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !back_overworld && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => {
+                    if let ServerMessage::DimensionChange { dimension } =
+                        decode_server(&frame).unwrap()
+                    {
+                        back_overworld = dimension == 0;
+                    }
+                }
+                Ok(None) => panic!("server closed awaiting end return"),
+                Err(_) => {}
+            }
+        }
+        assert!(back_overworld, "player did not return from the End");
+
     }
 
     // A second player joins: the first must be told about them (and

@@ -441,6 +441,11 @@ struct Game {
     dimension_loading_until: Option<Instant>,
     demo_portal: bool,
     demo_end: bool,
+    demo_ground_y: i32,
+    demo_frame_y: i32,
+    demo_queue: std::collections::VecDeque<(BlockPos, u16)>,
+    demo_queued: bool,
+    demo_last_send: Option<Instant>,
     body: Body,
     flying: bool,
     gamemode: GameMode,
@@ -710,6 +715,11 @@ impl App {
             dimension_loading_until: None,
             demo_portal: false,
             demo_end: false,
+            demo_ground_y: 0,
+            demo_frame_y: 0,
+            demo_queue: std::collections::VecDeque::new(),
+            demo_queued: false,
+            demo_last_send: None,
             body: Body::new(Vec3::new(0.5, 80.0, 0.5)),
             flying: false,
             gamemode: GameMode::Survival,
@@ -6083,6 +6093,7 @@ impl App {
             let mut end_frame_y = feet.y + 1;
             let (c0, c1, c2, c3) = (col(2), col(3), col(4), col(5));
             let eye = self.game.body.eye();
+            let mut end_built = false;
             if let Some(net) = &self.game.net {
                 let reach = if self.game.demo_end { 6.4 } else { 5.9 };
                 let mut send_place = |pos: BlockPos, face: u8, id: u16| {
@@ -6092,54 +6103,80 @@ impl App {
                     }
                 };
                 if self.game.demo_end {
+                    if self.game.demo_ground_y == 0 {
+                        self.game.demo_ground_y = feet.y;
+                    }
+                    if !self.game.flying {
+                        self.game.pending_fly_toggle = true;
+                        self.game.keys.insert(self.game.key_jump);
+                    } else if self.game.body.pos.y < self.game.demo_ground_y as f32 + 1.8 {
+                        self.game.keys.insert(self.game.key_jump);
+                    } else {
+                    self.game.keys.remove(&self.game.key_jump);
+                    end_built = true;
                     // Horizontal ring: stone platform under the
                     // ring+interior, then the 12 portal frames.
                     let perp: (i32, i32) = (-axis.1, axis.0);
-                    let centre = col(4);
+                    let centre = col(3);
                     let cell_at = |du: i32, dv: i32| {
                         (
                             centre.0 + perp.0 * du + axis.0 * dv,
                             centre.1 + perp.1 * du + axis.1 * dv,
                         )
                     };
-                    // Fill only columns whose ground sits below
-                    // platform level (from the mirrored world), so
-                    // the burst stays under the action limiter.
-                    let tops: Vec<(i32, i32, i32)> = {
-                        let mut v = Vec::new();
-                        if let Some(w) = self.game.cur_world() {
-                            for du in -2i32..=2 {
-                                for dv in -2..=2 {
-                                    let (x, z) = cell_at(du, dv);
-                                    let mut top = feet.y - 6;
-                                    for y in (feet.y - 6)..=(feet.y + 3) {
-                                        if block::is_solid(w.get_block(BlockPos::new(x, y, z))) {
-                                            top = y;
+                    // Queue fills+frames far-to-near (so near
+                    // blocks cannot block sightlines to far
+                    // supports), bottom-up within each column.
+                    // Sent a few at a time below to stay under
+                    // the server action limiter.
+                    if !self.game.demo_queued {
+                        self.game.demo_queued = true;
+                        let tops: Vec<(i32, i32, i32)> = {
+                            let mut v = Vec::new();
+                            if let Some(w) = self.game.cur_world() {
+                                for du in -2i32..=2 {
+                                    for dv in -2..=2 {
+                                        let (x, z) = cell_at(du, dv);
+                                        let mut top = feet.y - 16;
+                                        for y in (feet.y - 16)..=(feet.y + 3) {
+                                            if block::is_solid(w.get_block(BlockPos::new(x, y, z))) {
+                                                top = y;
+                                            }
                                         }
+                                        v.push((x, top, z));
                                     }
-                                    v.push((x, top, z));
                                 }
                             }
+                            v
+                        };
+                        let platform_y = tops.iter().map(|(_, top, _)| *top).max().unwrap_or(feet.y);
+                        end_frame_y = platform_y + 1;
+                        self.game.demo_frame_y = end_frame_y;
+                        let mut placements: Vec<(i32, i32, BlockPos, u16)> = Vec::new();
+                        let dist2 = |x: i32, z: i32| -> i32 {
+                            let dx = x as f32 + 0.5 - eye.x;
+                            let dz = z as f32 + 0.5 - eye.z;
+                            (dx * dx + dz * dz) as i32
+                        };
+                        for (x, top, z) in &tops {
+                            for y in (top + 1)..=platform_y {
+                                placements.push((dist2(*x, *z), y, BlockPos::new(*x, y, *z), block::STONE));
+                            }
                         }
-                        v
-                    };
-                    let platform_y = tops.iter().map(|(_, top, _)| *top).max().unwrap_or(feet.y);
-                    end_frame_y = platform_y + 1;
-                    for (x, top, z) in tops {
-                        for y in (top + 1)..=platform_y {
-                            send_place(BlockPos::new(x, y, z), 1, block::STONE);
+                        for du in -2i32..=2 {
+                            for dv in -2i32..=2 {
+                                if du.abs().max(dv.abs()) != 2 || (du.abs() == 2 && dv.abs() == 2) {
+                                    continue;
+                                }
+                                let (x, z) = cell_at(du, dv);
+                                placements.push((dist2(x, z), end_frame_y, BlockPos::new(x, end_frame_y, z), block::END_PORTAL_FRAME));
+                            }
+                        }
+                        placements.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                        for (_, _, pos, id) in placements {
+                            self.game.demo_queue.push_back((pos, id));
                         }
                     }
-                    // Far-to-near so near frames cannot block the
-                    // line of sight to far supports.
-                    for dv in (-2i32..=2).rev() {
-                        for du in -2i32..=2 {
-                            if du.abs().max(dv.abs()) != 2 || (du.abs() == 2 && dv.abs() == 2) {
-                                continue;
-                            }
-                            let (x, z) = cell_at(du, dv);
-                            send_place(BlockPos::new(x, end_frame_y, z), 1, block::END_PORTAL_FRAME);
-                        }
                     }
                 } else {
                 for c in [c0, c1, c2, c3] {
@@ -6166,15 +6203,37 @@ impl App {
                 send_place(BlockPos::new(c2.0, feet.y + 4, c2.1), face_toward_far, block::OBSIDIAN);
                 send_place(BlockPos::new(c1.0, feet.y + 4, c1.1), face_toward_far, block::OBSIDIAN);
                 }
+                // Drain queued end-demo placements slowly enough
+                // to stay under the server action limiter.
+                if self.game.demo_end {
+                    let due = self
+                        .game
+                        .demo_last_send
+                        .map(|t| t.elapsed() >= Duration::from_millis(200))
+                        .unwrap_or(true);
+                    if due && !self.game.demo_queue.is_empty() {
+                        self.game.demo_last_send = Some(Instant::now());
+                        for _ in 0..4 {
+                            match self.game.demo_queue.pop_front() {
+                                Some((pos, id)) => {
+                                    net.send(&ClientMessage::PlaceBlock { pos, face: 1, block_id: id });
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
             }
-            self.game.demo_lever = Some(if self.game.demo_end {
-                let (cx, cz) = col(4);
-                BlockPos::new(cx, end_frame_y, cz)
-            } else {
-                BlockPos::new(c0.0, feet.y, c0.1)
-            });
-            self.game.demo_placed = true;
-            self.game.demo_at = Some(Instant::now());
+            if !self.game.demo_end || (end_built && self.game.demo_queue.is_empty()) {
+                self.game.demo_lever = Some(if self.game.demo_end {
+                    let (cx, cz) = col(3);
+                    BlockPos::new(cx, self.game.demo_frame_y, cz)
+                } else {
+                    BlockPos::new(c0.0, feet.y, c0.1)
+                });
+                self.game.demo_placed = true;
+                self.game.demo_at = Some(Instant::now());
+            }
         }
         if (self.game.demo_circuit || self.game.demo_portal || self.game.demo_end)
             && self.game.demo_placed

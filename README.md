@@ -151,12 +151,17 @@ biomes, caves, trees, ores — including 26.4 Deep Freeze ice-cave
 blocks in the modern edition), day/night cycle, swimming, fall
 damage, health/hunger, LAN + internet multiplayer with UDP
 discovery, skin/resource-pack compatibility, and the vanilla
-menu/HUD flow.
+menu/HUD flow. Three dimensions are playable: the Overworld,
+the Nether (obsidian portals, /8 coordinate mapping), and the
+End (Eye-of-Ender frame portals to a fixed obsidian platform,
+end-stone island with obsidian pillars, a return-portal
+fountain, and the dragon circling the arena — basics only, no
+dragon fight yet).
 
-Planned next: chest GUI in the custom client, projectiles,
-full model JSON interpretation for packs, End dimension,
-Microsoft account authentication for online mode, greedy
-meshing.
+Planned next: the dragon fight (crystals, attacks, exit
+portal), chest/crafting GUIs in the custom client, projectiles,
+full model JSON interpretation for packs, Microsoft account
+authentication for online mode, greedy meshing.
 
 ## Tests
 
