@@ -216,6 +216,70 @@ fn ore_at(seed: i64, x: i32, y: i32, z: i32, version: TargetVersion) -> u16 {
     STONE
 }
 
+/// Seed derivation for the Nether dimension (from the overworld seed).
+pub fn nether_seed(overworld_seed: i64) -> i64 {
+    overworld_seed ^ 0x4e45_5448_4552
+}
+
+/// Nether terrain: netherrack caverns under a bedrock ceiling,
+/// lava lakes in the low areas, glowstone near the roof, soul-sand
+/// flats and magma pockets.
+pub fn generate_nether_chunk(seed: i64, _version: TargetVersion, cx: i32, cz: i32) -> Chunk {
+    let mut chunk = Chunk::empty();
+    for lx in 0..16i32 {
+        for lz in 0..16i32 {
+            let wx = cx * 16 + lx;
+            let wz = cz * 16 + lz;
+            let h = (64.0
+                + fbm2(seed ^ 0x4e45, wx, wz) * 16.0
+                + noise2(seed ^ 0x54, wx, wz, 7.0) * 2.0)
+                .round() as i32;
+            let h = h.clamp(30, 100);
+            let soul = noise2(seed ^ 0x5011, wx, wz, 48.0) > 0.45;
+            for y in 0..=h {
+                if y <= 1 || (y >= 126 && hash3(seed, wx, y, wz) % 2 == 0) || y == 127 {
+                    chunk.set_local(lx, y, lz, BEDROCK);
+                    continue;
+                }
+                let mut id = NETHERRACK;
+                if soul && y >= h - 2 {
+                    id = SOUL_SAND;
+                } else if y < h - 5 && hash3(seed ^ 0x9a6, wx, y, wz) % 90 == 0 {
+                    id = MAGMA_BLOCK;
+                } else if y > h - 8 && hash3(seed ^ 0x610, wx, y, wz) % 140 == 0 {
+                    id = GLOWSTONE;
+                }
+                // Caves.
+                if y > 5 && y < h - 4 {
+                    let cn = noise3(seed ^ 0xcabe, wx, y, wz, 11.0);
+                    if cn > 0.74 {
+                        id = AIR;
+                    }
+                }
+                if id != AIR {
+                    chunk.set_local(lx, y, lz, id);
+                }
+            }
+            // Lava lakes in low columns.
+            if h < 40 {
+                for y in (h + 1)..=36 {
+                    chunk.set_local(lx, y, lz, LAVA);
+                }
+            }
+            // Glowstone veins hanging near the ceiling.
+            if hash3(seed ^ 0x610, wx, 120, wz) % 90 == 0 {
+                for dy in 0..3 {
+                    let y = 122 - dy;
+                    if chunk.get_local(lx, y, lz) == AIR {
+                        chunk.set_local(lx, y, lz, GLOWSTONE);
+                    }
+                }
+            }
+        }
+    }
+    chunk
+}
+
 pub fn generate_chunk(seed: i64, version: TargetVersion, cx: i32, cz: i32) -> Chunk {
     let mut chunk = Chunk::empty();
     let modern = version == TargetVersion::Modern264;

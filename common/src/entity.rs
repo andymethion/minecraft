@@ -9,6 +9,7 @@ pub enum MobKind {
     Sheep,
     Chicken,
     Zombie,
+    PiglinZombie,
 }
 
 impl MobKind {
@@ -19,6 +20,7 @@ impl MobKind {
             3 => Some(MobKind::Sheep),
             4 => Some(MobKind::Chicken),
             5 => Some(MobKind::Zombie),
+            6 => Some(MobKind::PiglinZombie),
             _ => None,
         }
     }
@@ -30,6 +32,7 @@ impl MobKind {
             MobKind::Sheep => 3,
             MobKind::Chicken => 4,
             MobKind::Zombie => 5,
+            MobKind::PiglinZombie => 6,
         }
     }
 
@@ -40,6 +43,7 @@ impl MobKind {
             MobKind::Sheep => "Sheep",
             MobKind::Chicken => "Chicken",
             MobKind::Zombie => "Zombie",
+            MobKind::PiglinZombie => "Zombified Piglin",
         }
     }
 
@@ -48,7 +52,7 @@ impl MobKind {
             MobKind::Pig | MobKind::Cow => 10.0,
             MobKind::Sheep => 8.0,
             MobKind::Chicken => 4.0,
-            MobKind::Zombie => 20.0,
+            MobKind::Zombie | MobKind::PiglinZombie => 20.0,
         }
     }
 
@@ -56,7 +60,7 @@ impl MobKind {
         match self {
             MobKind::Pig | MobKind::Cow | MobKind::Sheep => 0.45,
             MobKind::Chicken => 0.3,
-            MobKind::Zombie => 0.3,
+            MobKind::Zombie | MobKind::PiglinZombie => 0.3,
         }
     }
 
@@ -65,14 +69,14 @@ impl MobKind {
             MobKind::Pig => 0.9,
             MobKind::Cow | MobKind::Sheep => 1.3,
             MobKind::Chicken => 0.7,
-            MobKind::Zombie => 1.95,
+            MobKind::Zombie | MobKind::PiglinZombie => 1.95,
         }
     }
 
     pub fn speed(self) -> f32 {
         match self {
             MobKind::Chicken => 1.8,
-            MobKind::Zombie => 2.4,
+            MobKind::Zombie | MobKind::PiglinZombie => 2.4,
             _ => 1.3,
         }
     }
@@ -86,7 +90,7 @@ impl MobKind {
         match self {
             MobKind::Pig | MobKind::Sheep | MobKind::Chicken => 1.0,
             MobKind::Cow => 2.0,
-            MobKind::Zombie => 5.0,
+            MobKind::Zombie | MobKind::PiglinZombie => 5.0,
         }
     }
 
@@ -98,6 +102,7 @@ impl MobKind {
             MobKind::Sheep => &[(ITEM_RAW_MUTTON, 1, 2), (WOOL, 1, 1)],
             MobKind::Chicken => &[(ITEM_FEATHER, 0, 2), (ITEM_RAW_CHICKEN, 1, 1)],
             MobKind::Zombie => &[(ITEM_ROTTEN_FLESH, 0, 2)],
+            MobKind::PiglinZombie => &[(ITEM_ROTTEN_FLESH, 0, 2), (ITEM_GOLD_NUGGET, 0, 2)],
         }
     }
 }
@@ -108,7 +113,7 @@ mod tests {
 
     #[test]
     fn kinds_roundtrip_and_drop_items_exist() {
-        for k in [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken, MobKind::Zombie] {
+        for k in [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken, MobKind::Zombie, MobKind::PiglinZombie] {
             assert_eq!(MobKind::from_id(k.id()), Some(k));
             for (item, min, max) in k.drops() {
                 assert!(crate::block::def(*item).is_some(), "drop item {item} not in registry");

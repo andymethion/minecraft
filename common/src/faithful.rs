@@ -53,6 +53,9 @@ const FILES: &[(&str, &[u8])] = &[
     ("redstone_lamp", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/redstone_lamp.png")),
     ("redstone_lamp_on", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/redstone_lamp_on.png")),
     ("door", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/oak_door_bottom.png")),
+    ("netherrack", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/netherrack.png")),
+    ("soul_sand", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/soul_sand.png")),
+    ("nether_bricks", include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/nether_bricks.png")),
 ];
 
 const GRASS_TOP: &[u8] = include_bytes!("../../resourcepacks/default-faithful32/assets/minecraft/textures/block/grass_block_top.png");

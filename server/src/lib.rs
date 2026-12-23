@@ -89,7 +89,10 @@ struct Player {
     last_attack_tick: u64,
     armor: [Option<ItemStack>; 4],
     cursor: Option<ItemStack>,
-    open_furnace: Option<BlockPos>,
+    open_furnace: Option<(i32, BlockPos)>,
+    dimension: i32,
+    portal_time: u32,
+    portal_cooldown_until: u64,
 }
 
 #[derive(Default)]
@@ -106,6 +109,7 @@ struct FurnaceUnit {
 struct MobUnit {
     id: u32,
     kind: MobKind,
+    dimension: i32,
     body: Body,
     home: Vec3,
     health: f32,
@@ -132,13 +136,15 @@ pub struct Engine {
     conns: Vec<Conn>,
     next_id: u32,
     entities: std::collections::HashMap<u32, MobUnit>,
-    furnaces: std::collections::HashMap<BlockPos, FurnaceUnit>,
-    wires: HashSet<BlockPos>,
-    components: HashSet<BlockPos>,
-    sources: HashSet<BlockPos>,
-    button_timers: HashMap<BlockPos, u64>,
-    tracked_chunks: HashSet<(i32, i32)>,
-    wire_power: HashMap<BlockPos, u8>,
+    furnaces: std::collections::HashMap<(i32, BlockPos), FurnaceUnit>,
+    wires: HashSet<(i32, BlockPos)>,
+    components: HashSet<(i32, BlockPos)>,
+    sources: HashSet<(i32, BlockPos)>,
+    button_timers: HashMap<(i32, BlockPos), u64>,
+    tracked_chunks: HashSet<(i32, i32, i32)>,
+    wire_power: HashMap<(i32, BlockPos), u8>,
+    portals: HashSet<(i32, BlockPos)>,
+    nether: Option<World>,
     next_entity_id: u32,
     tick: u64,
     time_of_day: u32,
@@ -216,6 +222,14 @@ pub fn serve_with_ready(
         s.set_nonblocking(true).ok();
     }
 
+    let nether_world = match World::load(&config.world_path.join("nether").join("world.dat")) {
+        Ok(Some(mut w)) => {
+            w.nether = true;
+            println!("[server] loaded nether ({} edits)", w.diffs.len());
+            Some(w)
+        }
+        _ => None,
+    };
     let mut engine = Engine {
         config,
         world,
@@ -224,6 +238,8 @@ pub fn serve_with_ready(
         next_id: 1,
         entities: std::collections::HashMap::new(),
         furnaces: std::collections::HashMap::new(),
+        nether: nether_world,
+        portals: HashSet::new(),
         wires: HashSet::new(),
         components: HashSet::new(),
         sources: HashSet::new(),
@@ -237,16 +253,16 @@ pub fn serve_with_ready(
         started: Instant::now(),
     };
     engine.load_furnaces();
-    engine.scan_chunk_redstone(0, 0);
+    engine.scan_chunk_redstone(0, 0, 0);
     {
-        let pressed: Vec<BlockPos> = engine
+        let pressed: Vec<(i32, BlockPos)> = engine
             .sources
             .iter()
             .copied()
-            .filter(|p| engine.world.get_block(*p) == block::BUTTON_PRESSED)
+            .filter(|(d, p)| engine.world_for(*d).get_block(*p) == block::BUTTON_PRESSED)
             .collect();
-        for pos in pressed {
-            engine.world.set_block(pos, block::BUTTON);
+        for (dim, pos) in pressed {
+            engine.dimension_world_mut(dim).set_block(pos, block::BUTTON);
         }
     }
     engine.recompute_redstone();
@@ -352,6 +368,138 @@ fn add_xp(p: &mut Player, points: f32) {
     }
 }
 
+
+/// Find a valid portal frame rectangle containing a clicked bottom
+/// obsidian block. Returns inclusive interior corners (min, max).
+fn find_portal_frame(world: &World, clicked: BlockPos) -> Option<(BlockPos, BlockPos)> {
+    for (ux, uz) in [(1, 0), (0, 1)] {
+        let mut lo = clicked;
+        while world.get_block(lo.offset(-ux, 0, -uz)) == block::OBSIDIAN {
+            lo = lo.offset(-ux, 0, -uz);
+        }
+        let mut hi = clicked;
+        while world.get_block(hi.offset(ux, 0, uz)) == block::OBSIDIAN {
+            hi = hi.offset(ux, 0, uz);
+        }
+        let width = (hi.x - lo.x).abs() + (hi.z - lo.z).abs() + 1;
+        if width < 4 {
+            continue;
+        }
+        // Find the top frame row: the first row at/above y+4 that is
+        // solid obsidian across the whole width, with obsidian side
+        // columns on every row below it (corners belong to both).
+        let mut found_top: Option<i32> = None;
+        for top_y in (clicked.y + 4)..=(clicked.y + 16) {
+            let mut row_ok = true;
+            let mut c = lo;
+            loop {
+                if world.get_block(BlockPos::new(c.x, top_y, c.z)) != block::OBSIDIAN {
+                    row_ok = false;
+                    break;
+                }
+                if c == hi {
+                    break;
+                }
+                c = c.offset(ux, 0, uz);
+            }
+            if !row_ok {
+                continue;
+            }
+            let mut sides_ok = true;
+            for y in (clicked.y + 1)..top_y {
+                if world.get_block(BlockPos::new(lo.x, y, lo.z)) != block::OBSIDIAN
+                    || world.get_block(BlockPos::new(hi.x, y, hi.z)) != block::OBSIDIAN
+                {
+                    sides_ok = false;
+                    break;
+                }
+            }
+            if sides_ok {
+                found_top = Some(top_y);
+                break;
+            }
+        }
+        let Some(top_y) = found_top else { continue };
+        let top_side = top_y - 1;
+        // Interior must be all air/portal.
+        let mut interior_ok = true;
+        let mut cx = lo.x + ux;
+        let mut cz = lo.z + uz;
+        loop {
+            for y in (clicked.y + 1)..=top_side {
+                let cell = BlockPos::new(cx, y, cz);
+                let id = world.get_block(cell);
+                if id != block::AIR && id != block::NETHER_PORTAL {
+                    interior_ok = false;
+                }
+            }
+            if cx == hi.x - ux && cz == hi.z - uz {
+                break;
+            }
+            cx += ux;
+            cz += uz;
+            if interior_ok == false {
+                break;
+            }
+        }
+        if !interior_ok {
+            continue;
+        }
+        let min = BlockPos::new(lo.x + ux, clicked.y + 1, lo.z + uz);
+        let max = BlockPos::new(hi.x - ux, top_side, hi.z - uz);
+        return Some((min, max));
+    }
+    None
+}
+
+/// Validate that a connected set of portal cells is still framed by obsidian.
+fn portal_frame_valid(world: &World, cells: &[BlockPos]) -> bool {
+    if cells.is_empty() {
+        return false;
+    }
+    let min_x = cells.iter().map(|c| c.x).min().unwrap();
+    let max_x = cells.iter().map(|c| c.x).max().unwrap();
+    let min_y = cells.iter().map(|c| c.y).min().unwrap();
+    let max_y = cells.iter().map(|c| c.y).max().unwrap();
+    let min_z = cells.iter().map(|c| c.z).min().unwrap();
+    let max_z = cells.iter().map(|c| c.z).max().unwrap();
+    // Determine the thin axis (all cells share x or all share z).
+    let (wmin, wmax, fixed_is_x) = if min_x == max_x {
+        (min_z, max_z, true)
+    } else if min_z == max_z {
+        (min_x, max_x, false)
+    } else {
+        return false;
+    };
+    let fixed = if fixed_is_x { min_x } else { min_z };
+    let at = |w: i32, y: i32| {
+        if fixed_is_x {
+            BlockPos::new(fixed, y, w)
+        } else {
+            BlockPos::new(w, y, fixed)
+        }
+    };
+    // Bottom and top frame rows.
+    for w in (wmin - 1)..=(wmax + 1) {
+        if world.get_block(at(w, min_y - 1)) != block::OBSIDIAN {
+            return false;
+        }
+        if world.get_block(at(w, max_y + 1)) != block::OBSIDIAN {
+            return false;
+        }
+    }
+    // Side columns.
+    for y in (min_y - 1)..=(max_y + 1) {
+        if world.get_block(at(wmin - 1, y)) != block::OBSIDIAN {
+            return false;
+        }
+        if world.get_block(at(wmax + 1, y)) != block::OBSIDIAN {
+            return false;
+        }
+    }
+    true
+}
+
 fn load_ops(path: &std::path::Path) -> HashSet<String> {
     let mut ops = HashSet::new();
     if let Ok(text) = std::fs::read_to_string(path) {
@@ -366,12 +514,64 @@ fn load_ops(path: &std::path::Path) -> HashSet<String> {
 }
 
 impl Engine {
+    fn world_for(&self, dim: i32) -> &World {
+        if dim == -1 {
+            self.nether.as_ref().unwrap_or(&self.world)
+        } else {
+            &self.world
+        }
+    }
+
+    fn dimension_world_mut(&mut self, dim: i32) -> &mut World {
+        if dim == -1 {
+            if self.nether.is_none() {
+                let mut w = World::new(
+                    minecraft_common::worldgen::nether_seed(self.world.seed),
+                    self.world.version,
+                );
+                w.nether = true;
+                w.gamemode = self.world.gamemode;
+                w.hardcore = self.world.hardcore;
+                self.nether = Some(w);
+            }
+            self.nether.as_mut().unwrap()
+        } else {
+            &mut self.world
+        }
+    }
+
+    fn broadcast_in_dimension(&mut self, dim: i32, msg: ServerMessage) {
+        let payload = protocol::encode_server(&msg);
+        let mut frame = Vec::with_capacity(payload.len() + 4);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        let targets: Vec<u32> = self
+            .players
+            .iter()
+            .filter(|(_, p)| p.dimension == dim)
+            .map(|(id, _)| *id)
+            .collect();
+        for conn in self.conns.iter_mut() {
+            if let Some(pid) = conn.player_id {
+                if targets.contains(&pid) {
+                    conn.outbound.extend_from_slice(&frame);
+                }
+            }
+        }
+    }
+
     fn save_path(&self) -> PathBuf {
         self.config.world_path.join("world.dat")
     }
 
     fn save_world(&mut self) {
         self.save_furnaces();
+        if let Some(nw) = &self.nether {
+            let nether_path = self.config.world_path.join("nether").join("world.dat");
+            if let Err(e) = nw.save(&nether_path) {
+                eprintln!("[server] nether save failed: {e}");
+            }
+        }
         match self.world.save(&self.save_path()) {
             Ok(()) => println!("[server] world saved ({} edits)", self.world.diffs.len()),
             Err(e) => eprintln!("[server] save failed: {e}"),
@@ -814,6 +1014,9 @@ impl Engine {
             armor: [None; 4],
             cursor: None,
             open_furnace: None,
+            dimension: 0,
+            portal_time: 0,
+            portal_cooldown_until: 0,
         };
         self.players.insert(player_id, player);
         self.conns[idx].player_id = Some(player_id);
@@ -829,6 +1032,7 @@ impl Engine {
                 version: self.world.version,
                 gamemode: self.config.gamemode,
                 hardcore: self.config.hardcore,
+                dimension: 0,
                 spawn,
                 inventory,
                 motd: self.config.motd.clone(),
@@ -844,6 +1048,7 @@ impl Engine {
                 skin_png: p.skin_png.clone(),
                 pos: p.body.pos,
                 yaw: p.body.yaw,
+                dimension: p.dimension,
             })
             .collect();
         for m in existing {
@@ -861,6 +1066,7 @@ impl Engine {
         let entity_spawns: Vec<ServerMessage> = self
             .entities
             .values()
+            .filter(|e| e.dimension == 0)
             .map(|e| ServerMessage::EntitySpawn {
                 entity_id: e.id,
                 kind: e.kind.id(),
@@ -879,6 +1085,7 @@ impl Engine {
                 skin_png,
                 pos: spawn,
                 yaw: spawn_yaw,
+                dimension: 0,
             },
         );
         self.broadcast_system(&format!("{name} joined the game"));
@@ -968,9 +1175,9 @@ impl Engine {
     }
 
     fn handle_respawn(&mut self, pid: u32) {
-        let (hardcore_dead, username) = {
+        let (hardcore_dead, username, respawn_dim) = {
             match self.players.get(&pid) {
-                Some(p) => (self.config.hardcore && p.dead, p.username.clone()),
+                Some(p) => (self.config.hardcore && p.dead, p.username.clone(), p.dimension),
                 None => return,
             }
         };
@@ -978,7 +1185,7 @@ impl Engine {
             self.send_to_player(pid, ServerMessage::System { text: "Hardcore: death is permanent. You spectate forever.".into() });
             return;
         }
-        let spawn = self.world.spawn_point();
+        let spawn = self.dimension_world_mut(respawn_dim).spawn_point();
         if let Some(p) = self.players.get_mut(&pid) {
             p.body.pos = spawn;
             p.body.vel = Vec3::ZERO;
@@ -998,24 +1205,27 @@ impl Engine {
         self.broadcast_system(&format!("{username} respawned"));
     }
 
-    fn player_eye_and_mode(&self, pid: u32) -> Option<(Vec3, GameMode)> {
-        self.players.get(&pid).map(|p| (p.body.eye(), p.gamemode))
+    fn player_eye_and_mode(&self, pid: u32) -> Option<(Vec3, GameMode, i32)> {
+        self.players.get(&pid).map(|p| (p.body.eye(), p.gamemode, p.dimension))
     }
 
     fn handle_start_mining(&mut self, pid: u32, pos: BlockPos) {
-        let (eye, mode) = match self.player_eye_and_mode(pid) {
+        let (eye, mode, dim) = match self.player_eye_and_mode(pid) {
             Some(v) => v,
             None => return,
         };
         if !mode.can_break() {
             return;
         }
-        let id = self.world.get_block(pos);
+        let id = self.world_for(dim).get_block(pos);
         if id == block::AIR || block::is_fluid(id) {
             return;
         }
         let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
         if !anticheat::within_reach(eye, centre, mode) {
+            if std::env::var("RS_DEBUG").is_ok() {
+                eprintln!("[place-reject] reach pos={pos:?} eye={eye:?} mode={mode:?}");
+            }
             self.register_violation(pid);
             return;
         }
@@ -1025,13 +1235,14 @@ impl Engine {
     }
 
     fn handle_finish_mining(&mut self, pid: u32, pos: BlockPos, _face: u8) {
-        let (eye, mode, start_tick, allowed) = {
+        let (eye, mode, start_tick, allowed, dim) = {
             match self.players.get_mut(&pid) {
                 Some(p) => (
                     p.body.eye(),
                     p.gamemode,
                     p.mining.filter(|(mp, _)| *mp == pos).map(|(_, t)| t),
                     p.action_limiter.allow(),
+                    p.dimension,
                 ),
                 None => return,
             }
@@ -1042,8 +1253,8 @@ impl Engine {
         if !mode.can_break() {
             return;
         }
-        let id = self.world.get_block(pos);
-        if id == block::AIR || block::is_fluid(id) {
+        let id = self.world_for(dim).get_block(pos);
+        if id == block::AIR || block::is_fluid(id) || id == block::NETHER_PORTAL {
             return;
         }
         if id == block::BEDROCK && mode == GameMode::Survival {
@@ -1058,7 +1269,7 @@ impl Engine {
         // be the target itself.
         let dir = centre - eye;
         let hit = physics::raycast(eye, dir, dir.length() + 0.5, |x, y, z| {
-            self.world.get_block(BlockPos::new(x, y, z))
+            self.world_for(dim).get_block(BlockPos::new(x, y, z))
         });
         let los_ok = match hit {
             Some(h) => h.block == pos,
@@ -1077,6 +1288,11 @@ impl Engine {
             }
         }
         let drop_id = match (self.world.version, id) {
+            (_, block::GRAVEL)
+                if minecraft_common::worldgen::hash3(self.tick as i64, pos.x, pos.y, pos.z) % 4 == 0 =>
+            {
+                block::ITEM_FLINT
+            }
             (_, when) if when == block::BEDROCK => id,
             (TargetVersion::Modern264, block::COAL_ORE) => block::ITEM_COAL,
             (TargetVersion::Modern264, block::IRON_ORE) => block::ITEM_RAW_IRON,
@@ -1090,14 +1306,17 @@ impl Engine {
                 p.inventory.give(drop_id, 1);
             }
         }
-        self.world.set_block(pos, block::AIR);
-        self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
+        self.dimension_world_mut(dim).set_block(pos, block::AIR);
+        self.broadcast_in_dimension(
+            dim,
+            ServerMessage::BlockUpdate { pos, block_id: block::AIR },
+        );
         if id == block::FURNACE {
-            self.furnaces.remove(&pos);
+            self.furnaces.remove(&(dim, pos));
             let affected: Vec<u32> = self
                 .players
                 .iter()
-                .filter(|(_, p)| p.open_furnace == Some(pos))
+                .filter(|(_, p)| p.open_furnace == Some((dim, pos)))
                 .map(|(pid, _)| *pid)
                 .collect();
             for pid in affected {
@@ -1107,8 +1326,11 @@ impl Engine {
                 self.send_to_player(pid, ServerMessage::FurnaceClose { pos });
             }
         }
-        self.untrack_redstone(pos);
+        self.untrack_redstone(dim, pos);
         self.recompute_redstone();
+        if id == block::OBSIDIAN {
+            self.prune_portals_near(dim, pos);
+        }
         if mode == GameMode::Survival {
             let xp = match id {
                 block::COAL_ORE => 3.0,
@@ -1131,9 +1353,9 @@ impl Engine {
     }
 
     fn handle_place(&mut self, pid: u32, pos: BlockPos, face: u8, block_id: u16) {
-        let (eye, mode, allowed) = {
+        let (eye, mode, allowed, dim) = {
             match self.players.get_mut(&pid) {
-                Some(p) => (p.body.eye(), p.gamemode, p.action_limiter.allow()),
+                Some(p) => (p.body.eye(), p.gamemode, p.action_limiter.allow(), p.dimension),
                 None => return,
             }
         };
@@ -1153,14 +1375,20 @@ impl Engine {
         if !(0..6).contains(&(face as usize)) {
             return;
         }
-        let existing = self.world.get_block(pos);
+        let existing = self.world_for(dim).get_block(pos);
         if existing != block::AIR && !block::is_fluid(existing) {
+            if std::env::var("RS_DEBUG").is_ok() {
+                eprintln!("[place-reject] occupied pos={pos:?} existing={existing} want={block_id}");
+            }
             return;
         }
         let (dx, dy, dz) = block::FACE_DIRS[face as usize];
         let support = pos.offset(-dx, -dy, -dz);
-        let support_id = self.world.get_block(support);
+        let support_id = self.world_for(dim).get_block(support);
         if support_id == block::AIR || block::is_fluid(support_id) {
+            if std::env::var("RS_DEBUG").is_ok() {
+                eprintln!("[place-reject] no-support pos={pos:?} support={support:?} id={support_id} want={block_id}");
+            }
             return;
         }
         let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
@@ -1176,9 +1404,12 @@ impl Engine {
         );
         let dir = face_point - eye;
         let hit = physics::raycast(eye, dir, dir.length() + 0.6, |x, y, z| {
-            self.world.get_block(BlockPos::new(x, y, z))
+            self.world_for(dim).get_block(BlockPos::new(x, y, z))
         });
         if !matches!(hit, Some(h) if h.block == support) {
+            if std::env::var("RS_DEBUG").is_ok() {
+                eprintln!("[place-reject] los pos={pos:?} support={support:?} hit={hit:?} eye={eye:?}");
+            }
             return;
         }
         // Intersection with the player's own body?
@@ -1208,9 +1439,9 @@ impl Engine {
                 p.inventory.take_one(block_id);
             }
         }
-        self.world.set_block(pos, block_id);
-        self.broadcast(ServerMessage::BlockUpdate { pos, block_id });
-        self.track_redstone(pos, block_id);
+        self.dimension_world_mut(dim).set_block(pos, block_id);
+        self.broadcast_in_dimension(dim, ServerMessage::BlockUpdate { pos, block_id });
+        self.track_redstone(dim, pos, block_id);
         self.recompute_redstone();
         if mode == GameMode::Survival {
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
@@ -1221,13 +1452,14 @@ impl Engine {
     }
 
     fn handle_attack(&mut self, pid: u32, entity_id: u32) {
-        let (eye, mode, selected, last_atk) = {
+        let (eye, mode, selected, last_atk, dim) = {
             match self.players.get(&pid) {
                 Some(p) => (
                     p.body.eye(),
                     p.gamemode,
                     p.inventory.selected_stack().map(|s| s.block_id),
                     p.last_attack_tick,
+                    p.dimension,
                 ),
                 None => return,
             }
@@ -1242,12 +1474,12 @@ impl Engine {
             return;
         }
         let (kind, centre, health) = match self.entities.get(&entity_id) {
-            Some(e) => (
+            Some(e) if e.dimension == dim => (
                 e.kind,
                 e.body.pos + Vec3::new(0.0, e.kind.height() / 2.0, 0.0),
                 e.health,
             ),
-            None => return,
+            _ => return,
         };
         let dist = eye.distance(centre);
         if dist > anticheat::max_reach(mode) + kind.half_width() + 0.5 {
@@ -1256,7 +1488,7 @@ impl Engine {
         // Line of sight: no wall closer than the target.
         let dir = centre - eye;
         let hit = physics::raycast(eye, dir, dist + 0.5, |x, y, z| {
-            self.world.get_block(BlockPos::new(x, y, z))
+            self.world_for(dim).get_block(BlockPos::new(x, y, z))
         });
         if let Some(h) = hit {
             if h.distance < dist - 0.75 {
@@ -1288,7 +1520,7 @@ impl Engine {
                 add_xp(p, kind.xp());
             }
             self.entities.remove(&entity_id);
-            self.broadcast(ServerMessage::EntityDespawn { entity_id });
+            self.broadcast_in_dimension(dim, ServerMessage::EntityDespawn { entity_id });
             let inv = self.players.get(&pid).map(|p| p.inventory.clone());
             if let Some(inv) = inv {
                 self.send_to_player(pid, ServerMessage::InventorySync { inventory: inv, armor: self.players.get(&pid).map(|p| p.armor).unwrap_or([None; 4]) });
@@ -1309,7 +1541,7 @@ impl Engine {
                 e.target = Some(
                     self.players.get(&pid).map(|p| p.body.pos).unwrap_or(e.body.pos),
                 );
-                self.broadcast(msg);
+                self.broadcast_in_dimension(dim, msg);
             }
         }
     }
@@ -1355,12 +1587,12 @@ impl Engine {
     fn tick_entities(&mut self, dt: f32) {
         // --- spawning (every second, near a player, on dry land) ---
         if self.tick % 20 == 0 && self.entities.len() < 24 {
-            if let Some((pid, ppos)) = self
+            if let Some((pid, ppos, pdim)) = self
                 .players
                 .keys()
                 .min()
                 .copied()
-                .map(|id| (id, self.players[&id].body.pos))
+                .map(|id| (id, self.players[&id].body.pos, self.players[&id].dimension))
             {
                 let h1 = minecraft_common::worldgen::hash3(self.tick as i64, pid as i32, 7, 0);
                 let h2 = minecraft_common::worldgen::hash3(self.tick as i64, pid as i32, 8, 0);
@@ -1369,13 +1601,20 @@ impl Engine {
                 let tx = (ppos.x + angle.sin() * dist).floor() as i32;
                 let tz = (ppos.z + angle.cos() * dist).floor() as i32;
                 let (cx, cz) = (tx.div_euclid(16), tz.div_euclid(16));
-                self.world.ensure_chunk(cx, cz);
-                let sy = self.world.surface_y(tx, tz);
-                let top = self.world.get_block(BlockPos::new(tx, sy, tz));
-                if matches!(top, block::GRASS_BLOCK | block::SNOW_BLOCK | block::DIRT) {
+                self.dimension_world_mut(pdim).ensure_chunk(cx, cz);
+                let sy = self.world_for(pdim).surface_y(tx, tz);
+                let top = self.world_for(pdim).get_block(BlockPos::new(tx, sy, tz));
+                let dry_land = if pdim == -1 {
+                    matches!(top, block::NETHERRACK | block::SOUL_SAND)
+                } else {
+                    matches!(top, block::GRASS_BLOCK | block::SNOW_BLOCK | block::DIRT)
+                };
+                if dry_land {
                     let night = (13000..23000).contains(&self.time_of_day);
                     let roll = minecraft_common::worldgen::hash3(self.tick as i64, 99, 5, 0) % 100;
-                    let kind = if night && roll < 35 {
+                    let kind = if pdim == -1 {
+                        if roll < 80 { MobKind::PiglinZombie } else { MobKind::Zombie }
+                    } else if night && roll < 35 {
                         MobKind::Zombie
                     } else {
                         [MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken]
@@ -1392,6 +1631,7 @@ impl Engine {
                         MobUnit {
                             id,
                             kind,
+                            dimension: pdim,
                             body,
                             home: spawn_pos,
                             health: kind.health(),
@@ -1402,27 +1642,31 @@ impl Engine {
                             attack_tick: 0,
                         },
                     );
-                    self.broadcast(ServerMessage::EntitySpawn {
-                        entity_id: id,
-                        kind: kind.id(),
-                        pos: spawn_pos,
-                        yaw: 0.0,
-                    });
+                    self.broadcast_in_dimension(
+                        pdim,
+                        ServerMessage::EntitySpawn {
+                            entity_id: id,
+                            kind: kind.id(),
+                            pos: spawn_pos,
+                            yaw: 0.0,
+                        },
+                    );
                 }
             }
         }
 
         // --- per-entity AI + physics ---
-        let player_snapshot: Vec<(u32, Vec3, GameMode)> = self
+        let player_snapshot: Vec<(u32, Vec3, GameMode, i32)> = self
             .players
             .iter()
-            .map(|(id, p)| (*id, p.body.pos, p.gamemode))
+            .map(|(id, p)| (*id, p.body.pos, p.gamemode, p.dimension))
             .collect();
         let mut damage_events: Vec<(u32, Vec3, Vec3)> = Vec::new(); // player, from, push
         let mut despawn: Vec<u32> = Vec::new();
-        let mut move_msgs: Vec<ServerMessage> = Vec::new();
+        let mut move_msgs: Vec<(i32, ServerMessage)> = Vec::new();
 
         for e in self.entities.values_mut() {
+            let mdim = e.dimension;
             let prev_pos = e.body.pos;
             e.think = e.think.saturating_sub(1);
             // Target selection.
@@ -1430,12 +1674,12 @@ impl Engine {
             if e.kind.hostile() {
                 let nearest = player_snapshot
                     .iter()
-                    .filter(|(_, pos, mode)| *mode != GameMode::Spectator)
-                    .min_by_key(|(_, pos, _)| {
+                    .filter(|(_, pos, mode, d)| *mode != GameMode::Spectator && *d == mdim)
+                    .min_by_key(|(_, pos, _, _)| {
                         (e.body.pos.distance_squared(*pos) * 100.0) as u32
                     })
-                    .filter(|(_, pos, _)| e.body.pos.distance(*pos) < 18.0)
-                    .map(|(_, pos, _)| *pos);
+                    .filter(|(_, pos, _, _)| e.body.pos.distance(*pos) < 18.0)
+                    .map(|(_, pos, _, _)| *pos);
                 desired = nearest.or(desired);
             } else if e.think == 0 {
                 e.think = 20 + (e.id % 10) as u32;
@@ -1445,9 +1689,9 @@ impl Engine {
                 let tx = (e.home.x + angle.sin() * dist).floor() as i32;
                 let tz = (e.home.z + angle.cos() * dist).floor() as i32;
                 let (cx, cz) = (tx.div_euclid(16), tz.div_euclid(16));
-                if self.world.chunk(cx, cz).is_some() {
-                    let sy = self.world.surface_y(tx, tz);
-                    let top = self.world.get_block(BlockPos::new(tx, sy, tz));
+                if (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).chunk(cx, cz).is_some() {
+                    let sy = (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).surface_y(tx, tz);
+                    let top = (if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }).get_block(BlockPos::new(tx, sy, tz));
                     if top != block::WATER && top != block::AIR {
                         desired = Some(Vec3::new(tx as f32 + 0.5, (sy + 1) as f32, tz as f32 + 0.5));
                     } else {
@@ -1495,12 +1739,15 @@ impl Engine {
                 e.stall = 0;
             }
 
-            physics::step(&self.world, &mut e.body, dt, true);
+            physics::step((if mdim == -1 { self.nether.as_ref().unwrap_or(&self.world) } else { &self.world }), &mut e.body, dt, true);
             e.last_pos = e.body.pos;
 
             // Hostile contact damage.
             if e.kind.hostile() {
-                for (pid, ppos, mode) in &player_snapshot {
+                for (pid, ppos, mode, pdim2) in &player_snapshot {
+                    if *pdim2 != mdim {
+                        continue;
+                    }
                     if *mode == GameMode::Spectator {
                         continue;
                     }
@@ -1514,28 +1761,31 @@ impl Engine {
             }
 
             // Despawn far from every player.
-            if !player_snapshot.is_empty()
-                && player_snapshot
-                    .iter()
-                    .all(|(_, pos, _)| e.body.pos.distance(*pos) > 80.0)
+            if player_snapshot
+                .iter()
+                .filter(|(_, _, _, d)| *d == mdim)
+                .all(|(_, pos, _, _)| e.body.pos.distance(*pos) > 80.0)
             {
                 despawn.push(e.id);
                 continue;
             }
 
-            move_msgs.push(ServerMessage::EntityMove {
+            move_msgs.push((mdim, ServerMessage::EntityMove {
                 entity_id: e.id,
                 pos: e.body.pos,
                 yaw: e.body.yaw,
                 pitch: e.body.pitch,
                 health: e.health,
                 on_ground: e.body.on_ground,
-            });
+            }));
         }
 
         for id in despawn {
-            if self.entities.remove(&id).is_some() {
-                self.broadcast(ServerMessage::EntityDespawn { entity_id: id });
+            if let Some(e) = self.entities.remove(&id) {
+                self.broadcast_in_dimension(
+                    e.dimension,
+                    ServerMessage::EntityDespawn { entity_id: id },
+                );
             }
         }
         for (pid, from, dir) in damage_events {
@@ -1548,36 +1798,36 @@ impl Engine {
             }
             self.sync_vitals(pid);
         }
-        for m in move_msgs {
-            self.broadcast(m);
+        for (d, m) in move_msgs {
+            self.broadcast_in_dimension(d, m);
         }
     }
 
 
     fn handle_open_furnace(&mut self, pid: u32, pos: BlockPos) {
-        let (eye, mode) = match self.player_eye_and_mode(pid) {
+        let (eye, mode, dim) = match self.player_eye_and_mode(pid) {
             Some(v) => v,
             None => return,
         };
         if mode == GameMode::Spectator {
             return;
         }
-        if self.world.get_block(pos) != block::FURNACE {
+        if self.world_for(dim).get_block(pos) != block::FURNACE {
             return;
         }
         let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
         if eye.distance(centre) > 6.5 {
             return;
         }
-        self.furnaces.entry(pos).or_default();
+        self.furnaces.entry((dim, pos)).or_default();
         if let Some(p) = self.players.get_mut(&pid) {
-            p.open_furnace = Some(pos);
+            p.open_furnace = Some((dim, pos));
         }
-        self.send_furnace_state(pid, pos);
+        self.send_furnace_state(pid, dim, pos);
     }
 
-    fn send_furnace_state(&mut self, pid: u32, pos: BlockPos) {
-        let Some(f) = self.furnaces.get(&pos) else { return };
+    fn send_furnace_state(&mut self, pid: u32, dim: i32, pos: BlockPos) {
+        let Some(f) = self.furnaces.get(&(dim, pos)) else { return };
         let msg = ServerMessage::FurnaceState {
             pos,
             input: f.input,
@@ -1589,8 +1839,8 @@ impl Engine {
         self.send_to_player(pid, msg);
     }
 
-    fn furnace_loc_stack(&self, pos: BlockPos, loc: u8) -> Option<Option<ItemStack>> {
-        let f = self.furnaces.get(&pos)?;
+    fn furnace_loc_stack(&self, dim: i32, pos: BlockPos, loc: u8) -> Option<Option<ItemStack>> {
+        let f = self.furnaces.get(&(dim, pos))?;
         Some(match loc {
             40 => f.input,
             41 => f.fuel,
@@ -1606,8 +1856,8 @@ impl Engine {
             50 => p.cursor,
             60..=63 => p.armor[(loc - 60) as usize],
             40..=42 => {
-                let pos = p.open_furnace?;
-                self.furnace_loc_stack(pos, loc)?
+                let (dim, pos) = p.open_furnace?;
+                self.furnace_loc_stack(dim, pos, loc)?
             }
             _ => None,
         }
@@ -1641,8 +1891,8 @@ impl Engine {
                 }
             }
             40..=42 => {
-                let Some(pos) = open_pos else { return false };
-                match self.furnaces.get_mut(&pos) {
+                let Some(key) = open_pos else { return false };
+                match self.furnaces.get_mut(&key) {
                     Some(f) => {
                         match loc {
                             40 => f.input = stack,
@@ -1673,12 +1923,12 @@ impl Engine {
         // Furnace slots require an open, still-present, nearby furnace.
         let furnace_locs = [a, b].iter().any(|l| (40..=42).contains(l));
         if furnace_locs {
-            let Some(pos) = open_pos else { return };
-            if self.world.get_block(pos) != block::FURNACE {
+            let Some((odim, opos)) = open_pos else { return };
+            if self.world_for(odim).get_block(opos) != block::FURNACE {
                 return;
             }
             let ppos = self.players[&pid].body.pos;
-            let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+            let centre = Vec3::new(opos.x as f32 + 0.5, opos.y as f32 + 0.5, opos.z as f32 + 0.5);
             if ppos.distance(centre) > 8.0 {
                 return;
             }
@@ -1711,12 +1961,12 @@ impl Engine {
         }
         // Track who last used the furnace for smelting XP.
         if furnace_locs {
-            if let Some(pos) = open_pos {
-                if let Some(f) = self.furnaces.get_mut(&pos) {
+            if let Some(key) = open_pos {
+                if let Some(f) = self.furnaces.get_mut(&key) {
                     f.last_player = pid;
                 }
+                self.send_furnace_state(pid, key.0, key.1);
             }
-            self.send_furnace_state(pid, open_pos.unwrap());
         }
         self.send_inventory_sync(pid);
     }
@@ -1733,8 +1983,8 @@ impl Engine {
 
     fn tick_furnaces(&mut self) {
         let mut xp_grants: Vec<(u32, f32)> = Vec::new();
-        let mut open_updates: Vec<(u32, BlockPos)> = Vec::new();
-        for (pos, f) in self.furnaces.iter_mut() {
+        let mut open_updates: Vec<(u32, i32, BlockPos)> = Vec::new();
+        for ((dim, pos), f) in self.furnaces.iter_mut() {
             let can_smelt = match (f.input, f.output) {
                 (Some(inp), out) => {
                     crafting::smelt_output(inp.block_id).map(|o| match out {
@@ -1790,7 +2040,7 @@ impl Engine {
             if f.burn_max > 0.0 && f.burn <= 0.0 {
                 f.burn_max = 0.0;
             }
-            let _ = pos;
+            let _ = (dim, pos);
         }
         for (pid, pts) in xp_grants {
             if let Some(p) = self.players.get_mut(&pid) {
@@ -1800,12 +2050,12 @@ impl Engine {
         }
         if self.tick % 10 == 0 {
             for p in self.players.values() {
-                if let Some(pos) = p.open_furnace {
-                    open_updates.push((p.id, pos));
+                if let Some((dim, pos)) = p.open_furnace {
+                    open_updates.push((p.id, dim, pos));
                 }
             }
-            for (pid, pos) in open_updates {
-                self.send_furnace_state(pid, pos);
+            for (pid, dim, pos) in open_updates {
+                self.send_furnace_state(pid, dim, pos);
             }
         }
     }
@@ -1813,11 +2063,12 @@ impl Engine {
     fn save_furnaces(&self) {
         let path = self.config.world_path.join("furnaces.dat");
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MCF1");
+        buf.extend_from_slice(b"MCF2");
         buf.extend_from_slice(&(self.furnaces.len() as u32).to_le_bytes());
         let mut entries: Vec<_> = self.furnaces.iter().collect();
-        entries.sort_by_key(|(p, _)| (p.x, p.y, p.z));
-        for (pos, f) in entries {
+        entries.sort_by_key(|((dim, p), _)| (*dim, p.x, p.y, p.z));
+        for ((dim, pos), f) in entries {
+            buf.extend_from_slice(&dim.to_le_bytes());
             buf.extend_from_slice(&pos.x.to_le_bytes());
             buf.extend_from_slice(&pos.y.to_le_bytes());
             buf.extend_from_slice(&pos.z.to_le_bytes());
@@ -1847,7 +2098,8 @@ impl Engine {
     fn load_furnaces(&mut self) {
         let path = self.config.world_path.join("furnaces.dat");
         let Ok(buf) = std::fs::read(&path) else { return };
-        if buf.len() < 8 || &buf[0..4] != b"MCF1" {
+        let v2 = buf.len() >= 4 && &buf[0..4] == b"MCF2";
+        if buf.len() < 8 || !(v2 || &buf[0..4] == b"MCF1") {
             return;
         }
         let n = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
@@ -1859,6 +2111,16 @@ impl Engine {
         };
         let _ = &mut read;
         for _ in 0..n {
+            let dim = if v2 {
+                if off + 4 > buf.len() {
+                    break;
+                }
+                let d = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                off += 4;
+                d
+            } else {
+                0
+            };
             if off + 12 > buf.len() {
                 break;
             }
@@ -1895,7 +2157,7 @@ impl Engine {
             let last_player = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap());
             off += 16;
             self.furnaces.insert(
-                BlockPos::new(x, y, z),
+                (dim, BlockPos::new(x, y, z)),
                 FurnaceUnit {
                     input: slots[0],
                     fuel: slots[1],
@@ -1911,39 +2173,43 @@ impl Engine {
     }
 
 
-    fn track_redstone(&mut self, pos: BlockPos, id: u16) {
+fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
         match id {
             block::REDSTONE_WIRE | block::REDSTONE_WIRE_ON => {
-                self.wires.insert(pos);
+                self.wires.insert((dim, pos));
             }
             block::REDSTONE_LAMP | block::REDSTONE_LAMP_ON | block::DOOR | block::DOOR_OPEN => {
-                self.components.insert(pos);
+                self.components.insert((dim, pos));
             }
             block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED => {
-                self.sources.insert(pos);
+                self.sources.insert((dim, pos));
+            }
+            block::NETHER_PORTAL => {
+                self.portals.insert((dim, pos));
             }
             _ => {}
         }
     }
 
-    fn untrack_redstone(&mut self, pos: BlockPos) {
-        self.wires.remove(&pos);
-        self.components.remove(&pos);
-        self.sources.remove(&pos);
-        self.button_timers.remove(&pos);
+    fn untrack_redstone(&mut self, dim: i32, pos: BlockPos) {
+        self.wires.remove(&(dim, pos));
+        self.components.remove(&(dim, pos));
+        self.sources.remove(&(dim, pos));
+        self.button_timers.remove(&(dim, pos));
+        self.portals.remove(&(dim, pos));
     }
 
-    fn scan_chunk_redstone(&mut self, cx: i32, cz: i32) {
-        if !self.tracked_chunks.insert((cx, cz)) {
+    fn scan_chunk_redstone(&mut self, dim: i32, cx: i32, cz: i32) {
+        if !self.tracked_chunks.insert((dim, cx, cz)) {
             return;
         }
-        let Some(chunk) = self.world.chunk(cx, cz).cloned() else { return };
+        let Some(chunk) = self.world_for(dim).chunk(cx, cz).cloned() else { return };
         for y in 0..minecraft_common::world::WORLD_HEIGHT {
             for z in 0..16 {
                 for x in 0..16 {
                     let id = chunk.get_local(x, y, z);
                     if id != block::AIR {
-                        self.track_redstone(BlockPos::new(cx * 16 + x, y, cz * 16 + z), id);
+                        self.track_redstone(dim, BlockPos::new(cx * 16 + x, y, cz * 16 + z), id);
                     }
                 }
             }
@@ -1951,48 +2217,117 @@ impl Engine {
     }
 
     fn handle_interact(&mut self, pid: u32, pos: BlockPos) {
-        let (eye, mode) = match self.player_eye_and_mode(pid) {
-            Some(v) => v,
-            None => return,
+        let (eye, mode, dim, selected) = {
+            match self.players.get(&pid) {
+                Some(p) => (
+                    p.body.eye(),
+                    p.gamemode,
+                    p.dimension,
+                    p.inventory.selected_stack().map(|s| s.block_id),
+                ),
+                None => return,
+            }
         };
         if mode == GameMode::Spectator {
             return;
         }
-        let id = self.world.get_block(pos);
-        if !matches!(id, block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED) {
+        let id = self.world_for(dim).get_block(pos);
+        if !matches!(
+            id,
+            block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED | block::OBSIDIAN
+        ) {
             return;
+        }
+        if std::env::var("RS_DEBUG").is_ok() {
+            eprintln!("[interact] pid={pid} pos={pos:?} block={id} eye={eye:?} mode={mode:?} selected={selected:?} dim={dim}");
         }
         let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
-        let dist = eye.distance(centre);
-        if dist > 6.5 {
+        if eye.distance(centre) > 6.5 {
             return;
         }
-        let hit = physics::raycast(eye, centre - eye, dist + 0.5, |x, y, z| {
-            self.world.get_block(BlockPos::new(x, y, z))
+        // Aim at the closest point of the block's AABB (the face a
+        // real player would click), not its centre: from inside a
+        // portal frame the centre ray clips the side column.
+        let closest = Vec3::new(
+            eye.x.clamp(pos.x as f32, pos.x as f32 + 1.0),
+            eye.y.clamp(pos.y as f32, pos.y as f32 + 1.0),
+            eye.z.clamp(pos.z as f32, pos.z as f32 + 1.0),
+        );
+        let dist = eye.distance(closest);
+        let hit = physics::raycast(eye, closest - eye, dist + 0.5, |x, y, z| {
+            self.world_for(dim).get_block(BlockPos::new(x, y, z))
         });
-        if !matches!(hit, Some(h) if h.block == pos) {
+        if std::env::var("RS_DEBUG").is_ok() {
+            eprintln!("[interact] dist={dist:.2} hit={hit:?}");
+        }
+        if let Some(h) = hit {
+            if h.block != pos && h.distance < dist - 0.75 {
+                return;
+            }
+        }
+        // Ignition: flint & steel on a valid obsidian frame.
+        if id == block::OBSIDIAN {
+            if selected == Some(block::ITEM_FLINT_AND_STEEL) || mode == GameMode::Creative {
+                let frame = find_portal_frame(self.world_for(dim), pos);
+                if std::env::var("RS_DEBUG").is_ok() {
+                    eprintln!("[interact] ignite attempt frame={frame:?}");
+                }
+                if let Some((a, b)) = frame {
+                    let mut updates = Vec::new();
+                    {
+                        let w = self.dimension_world_mut(dim);
+                        for x in a.x..=b.x {
+                            for y in a.y..=b.y {
+                                for z in a.z..=b.z {
+                                    let p = BlockPos::new(x, y, z);
+                                    if w.get_block(p) == block::AIR {
+                                        w.set_block(p, block::NETHER_PORTAL);
+                                        updates.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for p in updates {
+                        self.portals.insert((dim, p));
+                        self.broadcast_in_dimension(
+                            dim,
+                            ServerMessage::BlockUpdate { pos: p, block_id: block::NETHER_PORTAL },
+                        );
+                    }
+                }
+            }
             return;
         }
         match id {
             block::LEVER => {
-                self.world.set_block(pos, block::LEVER_ON);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::LEVER_ON });
+                self.dimension_world_mut(dim).set_block(pos, block::LEVER_ON);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::LEVER_ON },
+                );
                 self.recompute_redstone();
             }
             block::LEVER_ON => {
-                self.world.set_block(pos, block::LEVER);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::LEVER });
+                self.dimension_world_mut(dim).set_block(pos, block::LEVER);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::LEVER },
+                );
                 self.recompute_redstone();
             }
             block::BUTTON => {
-                self.world.set_block(pos, block::BUTTON_PRESSED);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::BUTTON_PRESSED });
-                self.button_timers.insert(pos, self.tick);
+                self.dimension_world_mut(dim).set_block(pos, block::BUTTON_PRESSED);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::BUTTON_PRESSED },
+                );
+                self.button_timers.insert((dim, pos), self.tick);
                 self.recompute_redstone();
             }
             block::BUTTON_PRESSED => {
                 // Re-pressing refreshes the timer (vanilla behaviour).
-                self.button_timers.insert(pos, self.tick);
+                self.button_timers.insert((dim, pos), self.tick);
             }
             _ => {}
         }
@@ -2002,64 +2337,101 @@ impl Engine {
         if self.button_timers.is_empty() {
             return;
         }
-        let expired: Vec<BlockPos> = self
+        let expired: Vec<(i32, BlockPos)> = self
             .button_timers
             .iter()
             .filter(|(_, t)| self.tick >= **t + 20)
-            .map(|(p, _)| *p)
+            .map(|(k, _)| *k)
             .collect();
         if expired.is_empty() {
             return;
         }
-        for pos in expired {
-            self.button_timers.remove(&pos);
-            if self.world.get_block(pos) == block::BUTTON_PRESSED {
-                self.world.set_block(pos, block::BUTTON);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::BUTTON });
+        for (dim, pos) in expired {
+            self.button_timers.remove(&(dim, pos));
+            if self.world_for(dim).get_block(pos) == block::BUTTON_PRESSED {
+                self.dimension_world_mut(dim).set_block(pos, block::BUTTON);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos, block_id: block::BUTTON },
+                );
             }
         }
         self.recompute_redstone();
     }
 
-    /// Recompute the whole redstone network from tracked cells.
-    /// Rules (floor-mounted sources, documented simplification):
-    /// a lever/button powers the block directly below it (15);
-    /// wire on/against a strong block gets 15/14; wire-to-wire
-    /// decay is 1 per cell; lamps and doors are powered by any
-    /// neighbouring strong block or powered wire.
     fn recompute_redstone(&mut self) {
-        if self.wires.is_empty() && self.sources.is_empty() && self.components.is_empty() {
-            self.wire_power.clear();
-            return;
-        }
-        // Prune unsupported wires/sources (their support was broken).
-        let mut to_break: Vec<BlockPos> = Vec::new();
-        for pos in self.wires.iter().copied() {
-            if !block::is_solid(self.world.get_block(pos.offset(0, -1, 0))) {
-                to_break.push(pos);
+        for dim in [0, -1] {
+            if dim == -1 && self.nether.is_none() {
+                continue;
+            }
+            let any = self.wires.iter().any(|(d, _)| *d == dim)
+                || self.sources.iter().any(|(d, _)| *d == dim)
+                || self.components.iter().any(|(d, _)| *d == dim);
+            if any {
+                self.recompute_dim(dim);
             }
         }
-        for pos in self.sources.iter().copied() {
-            if !block::is_solid(self.world.get_block(pos.offset(0, -1, 0))) {
-                to_break.push(pos);
+    }
+
+    fn recompute_dim(&mut self, dim: i32) {
+        let wires_d: Vec<BlockPos> = self
+            .wires
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, p)| *p)
+            .collect();
+        let sources_d: Vec<BlockPos> = self
+            .sources
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, p)| *p)
+            .collect();
+        let comps_d: Vec<BlockPos> = self
+            .components
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, p)| *p)
+            .collect();
+        if wires_d.is_empty() && sources_d.is_empty() && comps_d.is_empty() {
+            return;
+        }
+        // Prune unsupported wires/sources.
+        let mut to_break: Vec<BlockPos> = Vec::new();
+        for pos in wires_d.iter().chain(sources_d.iter()) {
+            if !block::is_solid(self.world_for(dim).get_block(pos.offset(0, -1, 0))) {
+                to_break.push(*pos);
             }
         }
         for pos in to_break {
-            self.untrack_redstone(pos);
-            self.world.set_block(pos, block::AIR);
-            self.broadcast(ServerMessage::BlockUpdate { pos, block_id: block::AIR });
+            self.untrack_redstone(dim, pos);
+            self.dimension_world_mut(dim).set_block(pos, block::AIR);
+            self.broadcast_in_dimension(
+                dim,
+                ServerMessage::BlockUpdate { pos, block_id: block::AIR },
+            );
         }
+        let wires_set: HashSet<BlockPos> = self
+            .wires
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, p)| *p)
+            .collect();
         // Strongly powered blocks (support under an active floor source).
         let strong: HashSet<BlockPos> = self
             .sources
             .iter()
             .copied()
-            .filter(|p| matches!(self.world.get_block(*p), block::LEVER_ON | block::BUTTON_PRESSED))
+            .filter(|(d, p)| *d == dim)
+            .map(|(_, p)| p)
+            .filter(|p| {
+                matches!(
+                    self.world_for(dim).get_block(*p),
+                    block::LEVER_ON | block::BUTTON_PRESSED
+                )
+            })
             .map(|p| p.offset(0, -1, 0))
             .collect();
-        // Weakly powered blocks: strong blocks weakly power their
-        // six neighbours (this is how a wire on the next block over
-        // receives current from a lever's support block).
+        // Weakly powered: strong blocks weakly power their neighbours.
         let mut weak: HashSet<BlockPos> = strong.iter().copied().collect();
         for b in &strong {
             for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
@@ -2069,7 +2441,7 @@ impl Engine {
         // Wire power BFS.
         let mut power: HashMap<BlockPos, u8> = HashMap::new();
         let mut queue: VecDeque<BlockPos> = VecDeque::new();
-        for wire in &self.wires {
+        for wire in &wires_set {
             let mut p = 0u8;
             if weak.contains(&wire.offset(0, -1, 0)) {
                 p = 15;
@@ -2091,7 +2463,7 @@ impl Engine {
             }
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let n = pos.offset(dx, 0, dz);
-                if self.wires.contains(&n) {
+                if wires_set.contains(&n) {
                     let np = cur - 1;
                     if power.get(&n).copied().unwrap_or(0) < np {
                         power.insert(n, np);
@@ -2101,30 +2473,31 @@ impl Engine {
             }
         }
         // Apply wire states.
-        let wire_list: Vec<BlockPos> = self.wires.iter().copied().collect();
-        for pos in wire_list {
-            let want = if power.get(&pos).copied().unwrap_or(0) > 0 {
+        for pos in &wires_set {
+            let want = if power.get(pos).copied().unwrap_or(0) > 0 {
                 block::REDSTONE_WIRE_ON
             } else {
                 block::REDSTONE_WIRE
             };
-            if self.world.get_block(pos) != want {
-                self.world.set_block(pos, want);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: want });
+            if self.world_for(dim).get_block(*pos) != want {
+                self.dimension_world_mut(dim).set_block(*pos, want);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos: *pos, block_id: want },
+                );
             }
         }
         // Apply lamp/door states.
-        let comps: Vec<BlockPos> = self.components.iter().copied().collect();
-        for pos in comps {
+        for pos in &comps_d {
             let powered = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
                 .iter()
                 .any(|(dx, dy, dz)| {
                     let n = pos.offset(*dx, *dy, *dz);
                     strong.contains(&n)
                         || weak.contains(&n)
-                        || (self.wires.contains(&n) && power.get(&n).copied().unwrap_or(0) > 0)
+                        || (wires_set.contains(&n) && power.get(&n).copied().unwrap_or(0) > 0)
                 });
-            let cur = self.world.get_block(pos);
+            let cur = self.world_for(dim).get_block(*pos);
             let want = match cur {
                 block::REDSTONE_LAMP | block::REDSTONE_LAMP_ON => {
                     if powered { block::REDSTONE_LAMP_ON } else { block::REDSTONE_LAMP }
@@ -2135,27 +2508,265 @@ impl Engine {
                 _ => continue,
             };
             if want != cur {
-                self.world.set_block(pos, want);
-                self.broadcast(ServerMessage::BlockUpdate { pos, block_id: want });
+                self.dimension_world_mut(dim).set_block(*pos, want);
+                self.broadcast_in_dimension(
+                    dim,
+                    ServerMessage::BlockUpdate { pos: *pos, block_id: want },
+                );
             }
         }
-        self.wire_power = power;
+        for (pos, p) in power {
+            self.wire_power.insert((dim, pos), p);
+        }
+    }
+
+    /// Remove portal blocks whose frame was damaged (vanilla behaviour).
+    fn prune_portals_near(&mut self, dim: i32, broken: BlockPos) {
+        let seeds: Vec<BlockPos> = self
+            .portals
+            .iter()
+            .filter(|(d, p)| {
+                *d == dim
+                    && (p.x - broken.x).abs() <= 6
+                    && (p.y - broken.y).abs() <= 6
+                    && (p.z - broken.z).abs() <= 6
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        if seeds.is_empty() {
+            return;
+        }
+        let mut visited: HashSet<BlockPos> = HashSet::new();
+        for seed in seeds {
+            if visited.contains(&seed) {
+                continue;
+            }
+            // BFS one connected portal component.
+            let mut component: Vec<BlockPos> = Vec::new();
+            let mut stack = vec![seed];
+            visited.insert(seed);
+            while let Some(p) = stack.pop() {
+                component.push(p);
+                for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                    let n = p.offset(dx, dy, dz);
+                    if self.portals.contains(&(dim, n)) && !visited.contains(&n) {
+                        visited.insert(n);
+                        stack.push(n);
+                    }
+                }
+            }
+            if !portal_frame_valid(self.world_for(dim), &component) {
+                for p in component {
+                    self.portals.remove(&(dim, p));
+                    self.dimension_world_mut(dim).set_block(p, block::AIR);
+                    self.broadcast_in_dimension(
+                        dim,
+                        ServerMessage::BlockUpdate { pos: p, block_id: block::AIR },
+                    );
+                }
+            }
+        }
+    }
+
+    fn travel_player(&mut self, pid: u32) {
+        let (old_dim, username, skin_png, pos, yaw, pitch) = {
+            match self.players.get(&pid) {
+                Some(p) => (
+                    p.dimension,
+                    p.username.clone(),
+                    p.skin_png.clone(),
+                    p.body.pos,
+                    p.body.yaw,
+                    p.body.pitch,
+                ),
+                None => return,
+            }
+        };
+        let to_dim = if old_dim == 0 { -1 } else { 0 };
+        let mapped_x = if to_dim == -1 { (pos.x / 8.0).floor() } else { pos.x * 8.0 };
+        let mapped_z = if to_dim == -1 { (pos.z / 8.0).floor() } else { pos.z * 8.0 };
+        let mapped_y = pos.y.clamp(4.0, if to_dim == -1 { 100.0 } else { 250.0 });
+        let target = Vec3::new(mapped_x, mapped_y, mapped_z);
+        // Ensure the destination world exists.
+        {
+            let _ = self.dimension_world_mut(to_dim);
+        }
+        let nearest: Option<BlockPos> = self
+            .portals
+            .iter()
+            .filter(|(d, _)| *d == to_dim)
+            .map(|(_, p)| *p)
+            .min_by_key(|p| {
+                let c = Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5);
+                (c.distance_squared(target) * 100.0) as u64
+            })
+            .filter(|p| {
+                Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5).distance(target) < 128.0
+            });
+        let dest_feet: Vec3 = if let Some(cell) = nearest {
+            let mut bottom = cell;
+            while self.world_for(to_dim).get_block(bottom.offset(0, -1, 0)) == block::NETHER_PORTAL {
+                bottom = bottom.offset(0, -1, 0);
+            }
+            Vec3::new(bottom.x as f32 + 0.5, bottom.y as f32, bottom.z as f32 + 0.5)
+        } else {
+            // Build a fresh portal frame at the mapped position.
+            let mx = mapped_x.floor() as i32;
+            let mz = mapped_z.floor() as i32;
+            let bx = mx - 1;
+            let mut updates: Vec<(BlockPos, u16)> = Vec::new();
+            let platform_id = if to_dim == -1 { block::NETHERRACK } else { block::STONE };
+            {
+                let w = self.dimension_world_mut(to_dim);
+                w.ensure_chunk(bx.div_euclid(16), mz.div_euclid(16));
+                let gy = w.surface_y(mx, mz).clamp(2, if to_dim == -1 { 110 } else { 240 });
+                let mut set = |w: &mut World, p: BlockPos, id: u16, ups: &mut Vec<(BlockPos, u16)>| {
+                    w.set_block(p, id);
+                    ups.push((p, id));
+                };
+                for x in bx..=bx + 3 {
+                    set(w, BlockPos::new(x, gy, mz), platform_id, &mut updates);
+                    set(w, BlockPos::new(x, gy + 1, mz), block::OBSIDIAN, &mut updates);
+                    set(w, BlockPos::new(x, gy + 5, mz), block::OBSIDIAN, &mut updates);
+                }
+                for y in gy + 2..=gy + 4 {
+                    set(w, BlockPos::new(bx, y, mz), block::OBSIDIAN, &mut updates);
+                    set(w, BlockPos::new(bx + 3, y, mz), block::OBSIDIAN, &mut updates);
+                    set(w, BlockPos::new(bx + 1, y, mz), block::NETHER_PORTAL, &mut updates);
+                    set(w, BlockPos::new(bx + 2, y, mz), block::NETHER_PORTAL, &mut updates);
+                }
+                (bx, gy)
+            };
+            let (bx, gy) = {
+                // recompute from the updates: bottom frame row is gy+1
+                let bottom_y = updates
+                    .iter()
+                    .filter(|(_, id)| *id == block::NETHER_PORTAL)
+                    .map(|(p, _)| p.y)
+                    .min()
+                    .unwrap_or(35);
+                let min_x = updates
+                    .iter()
+                    .filter(|(_, id)| *id == block::NETHER_PORTAL)
+                    .map(|(p, _)| p.x)
+                    .min()
+                    .unwrap_or(mx);
+                (min_x, bottom_y)
+            };
+            let _ = (bx, gy);
+            for (p, id) in &updates {
+                if *id == block::NETHER_PORTAL {
+                    self.portals.insert((to_dim, *p));
+                }
+                self.broadcast_in_dimension(
+                    to_dim,
+                    ServerMessage::BlockUpdate { pos: *p, block_id: *id },
+                );
+            }
+            let first_portal = updates
+                .iter()
+                .find(|(_, id)| *id == block::NETHER_PORTAL)
+                .map(|(p, _)| *p)
+                .unwrap_or(BlockPos::new(mx, 35, mz));
+            Vec3::new(first_portal.x as f32 + 0.5, first_portal.y as f32, first_portal.z as f32 + 0.5)
+        };
+
+        // Leave the old dimension (others), switch, arrive (others).
+        self.broadcast_in_dimension(old_dim, ServerMessage::PlayerLeft { player_id: pid });
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.dimension = to_dim;
+            p.body.pos = dest_feet;
+            p.body.vel = Vec3::ZERO;
+            p.body.yaw = yaw;
+            p.body.pitch = pitch;
+            p.sent_chunks.clear();
+            p.portal_time = 0;
+            p.portal_cooldown_until = self.tick + 100;
+            p.last_client_pos = dest_feet;
+        }
+        self.send_to_player(pid, ServerMessage::DimensionChange { dimension: to_dim });
+        self.send_to_player(
+            pid,
+            ServerMessage::Correction {
+                pos: dest_feet,
+                vel: Vec3::ZERO,
+                yaw,
+                pitch,
+            },
+        );
+        self.send_to_player(
+            pid,
+            ServerMessage::System {
+                text: if to_dim == -1 {
+                    "You arrived in the Nether.".into()
+                } else {
+                    "You returned to the Overworld.".into()
+                },
+            },
+        );
+        self.broadcast_in_dimension(
+            to_dim,
+            ServerMessage::PlayerJoined {
+                player_id: pid,
+                username: username.clone(),
+                skin_png: skin_png.clone(),
+                pos: dest_feet,
+                yaw,
+                dimension: to_dim,
+            },
+        );
+        // The traveler sees existing players/entities in the new dimension.
+        let others: Vec<ServerMessage> = self
+            .players
+            .iter()
+            .filter(|(id, p)| **id != pid && p.dimension == to_dim)
+            .map(|(id, p)| ServerMessage::PlayerJoined {
+                player_id: *id,
+                username: p.username.clone(),
+                skin_png: p.skin_png.clone(),
+                pos: p.body.pos,
+                yaw: p.body.yaw,
+                dimension: to_dim,
+            })
+            .collect();
+        for m in others {
+            self.send_conn_by_player(pid, m);
+        }
+        let spawns: Vec<ServerMessage> = self
+            .entities
+            .values()
+            .filter(|e| e.dimension == to_dim)
+            .map(|e| ServerMessage::EntitySpawn {
+                entity_id: e.id,
+                kind: e.kind.id(),
+                pos: e.body.pos,
+                yaw: e.body.yaw,
+            })
+            .collect();
+        for m in spawns {
+            self.send_conn_by_player(pid, m);
+        }
+    }
+
+    fn send_conn_by_player(&mut self, pid: u32, msg: ServerMessage) {
+        self.send_to_player(pid, msg);
     }
 
     fn tick_simulation(&mut self) {
         let dt = 0.05f32;
         let ids: Vec<u32> = self.players.keys().copied().collect();
-        let mut moves: Vec<ServerMessage> = Vec::new();
+        let mut moves: Vec<(i32, ServerMessage)> = Vec::new();
+        let mut travel_pids: Vec<u32> = Vec::new();
 
         for pid in ids {
             // Clone what we need to avoid holding borrows.
-            let (intent, gamemode, was_dead) = {
+            let (intent, gamemode, was_dead, dim) = {
                 let p = &self.players[&pid];
-                (p.intent, p.gamemode, p.dead)
+                (p.intent, p.gamemode, p.dead, p.dimension)
             };
             let mut flying = self.players[&pid].flying;
             let mut body = self.players[&pid].body;
-            physics::drive_body(&self.world, &mut body, intent, gamemode, &mut flying, dt);
+            physics::drive_body(self.world_for(dim), &mut body, intent, gamemode, &mut flying, dt);
             if let Some(p) = self.players.get_mut(&pid) {
                 p.body = body;
                 p.flying = flying;
@@ -2260,10 +2871,44 @@ impl Engine {
                 }
             }
 
+            // Portal travel: standing in a portal for 80 ticks (4s)
+            // moves the player to the other dimension (with cooldown).
+            {
+                let in_portal = {
+                    let w = self.world_for(dim);
+                    let bp = body.pos;
+                    let feet_block = BlockPos::new(
+                        bp.x.floor() as i32,
+                        bp.y.floor() as i32,
+                        bp.z.floor() as i32,
+                    );
+                    let eye = body.eye();
+                    let eye_block = BlockPos::new(
+                        eye.x.floor() as i32,
+                        eye.y.floor() as i32,
+                        eye.z.floor() as i32,
+                    );
+                    w.get_block(feet_block) == block::NETHER_PORTAL
+                        || w.get_block(eye_block) == block::NETHER_PORTAL
+                };
+                let cooldown = self.players[&pid].portal_cooldown_until;
+                if in_portal && gamemode != GameMode::Spectator && self.tick >= cooldown {
+                    if let Some(p) = self.players.get_mut(&pid) {
+                        p.portal_time += 1;
+                        if p.portal_time >= 80 {
+                            p.portal_time = 0;
+                            travel_pids.push(pid);
+                        }
+                    }
+                } else if let Some(p) = self.players.get_mut(&pid) {
+                    p.portal_time = 0;
+                }
+            }
+
             // Broadcast this player's authoritative state.
             {
                 let p = &self.players[&pid];
-                moves.push(ServerMessage::PlayerMoved {
+                moves.push((dim, ServerMessage::PlayerMoved {
                     player_id: pid,
                     pos: p.body.pos,
                     yaw: p.body.yaw,
@@ -2271,12 +2916,15 @@ impl Engine {
                     gamemode: p.gamemode.id(),
                     sneaking: p.intent.sneak,
                     on_ground: p.body.on_ground,
-                });
+                }));
             }
         }
 
-        for m in moves {
-            self.broadcast(m);
+        for (d, m) in moves {
+            self.broadcast_in_dimension(d, m);
+        }
+        for pid in travel_pids {
+            self.travel_player(pid);
         }
         self.tick_entities(dt);
         self.tick_redstone_buttons();
@@ -2291,6 +2939,7 @@ impl Engine {
         let radius = self.config.view_distance;
         let pids: Vec<u32> = self.players.keys().copied().collect();
         for pid in pids {
+            let pdim = self.players[&pid].dimension;
             let body_pos = self.players[&pid].body.pos;
             let pcx = (body_pos.x.floor() as i32).div_euclid(16);
             let pcz = (body_pos.z.floor() as i32).div_euclid(16);
@@ -2319,10 +2968,10 @@ impl Engine {
             to_send.sort_by_key(|c| (c.0 - pcx).abs() + (c.1 - pcz).abs());
             to_send.truncate(8);
             for (cx, cz) in to_send {
-                let data = self.world.serialize_chunk(cx, cz);
+                let data = self.dimension_world_mut(pdim).serialize_chunk(cx, cz);
                 self.send_to_player(pid, ServerMessage::ChunkData { cx, cz, data });
                 self.players.get_mut(&pid).unwrap().sent_chunks.insert((cx, cz));
-                self.scan_chunk_redstone(cx, cz);
+                self.scan_chunk_redstone(pdim, cx, cz);
             }
             for (cx, cz) in to_unload {
                 self.send_to_player(pid, ServerMessage::ChunkUnload { cx, cz });

@@ -434,7 +434,12 @@ struct Game {
 
     // Session state.
     net: Option<NetConn>,
-    world: Option<World>,
+    dim_worlds: std::collections::HashMap<i32, World>,
+    dimension: i32,
+    join_seed: i64,
+    join_version: TargetVersion,
+    dimension_loading_until: Option<Instant>,
+    demo_portal: bool,
     body: Body,
     flying: bool,
     gamemode: GameMode,
@@ -496,6 +501,15 @@ struct Game {
 }
 
 impl Game {
+    fn cur_world(&self) -> Option<&World> {
+        self.dim_worlds.get(&self.dimension)
+    }
+
+    fn cur_world_mut(&mut self) -> Option<&mut World> {
+        let d = self.dimension;
+        self.dim_worlds.get_mut(&d)
+    }
+
     fn push_chat(&mut self, sender: &str, text: &str) {
         self.chat.push((sender.to_string(), text.to_string()));
         if self.chat.len() > 100 {
@@ -688,7 +702,12 @@ impl App {
             egui_atlas: None,
             atlas_uvs: std::collections::HashMap::new(),
             net: None,
-            world: None,
+            dim_worlds: std::collections::HashMap::new(),
+            dimension: 0,
+            join_seed: 0,
+            join_version: TargetVersion::Modern264,
+            dimension_loading_until: None,
+            demo_portal: false,
             body: Body::new(Vec3::new(0.5, 80.0, 0.5)),
             flying: false,
             gamemode: GameMode::Survival,
@@ -773,6 +792,7 @@ impl App {
                 Ok("friends") => game.screen = UiScreen::Friends,
                 Ok("furnace") => game.shot_flags |= 8,
                 Ok("redstone") => game.demo_circuit = true,
+                Ok("netherportal") => game.demo_portal = true,
                 Ok("editworld") => {
                     game.worlds = scan_worlds();
                     game.selected_world = Some(0);
@@ -930,7 +950,8 @@ impl App {
         }
         self.game.connected = false;
         self.game.connecting = false;
-        self.game.world = None;
+        self.game.dim_worlds.clear();
+        self.game.dimension = 0;
         self.game.remote.clear();
         self.game.mouse_left = false;
         self.game.mouse_right = false;
@@ -1041,13 +1062,18 @@ impl App {
                 player_id,
                 seed,
                 version,
+                dimension,
                 gamemode,
                 hardcore,
                 spawn,
                 inventory,
                 motd,
             } => {
-                self.game.world = Some(World::new(seed, version));
+                self.game.dim_worlds.clear();
+                self.game.dim_worlds.insert(dimension, World::new(seed, version));
+                self.game.dimension = dimension;
+                self.game.join_seed = seed;
+                self.game.join_version = version;
                 self.game.player_id = player_id;
                 self.game.gamemode = gamemode;
                 self.game.hardcore_world = hardcore;
@@ -1067,12 +1093,13 @@ impl App {
                 self.game.dirty_chunks.clear();
             }
             ServerMessage::ChunkData { cx, cz, data } => {
-                if self.game.world.is_none() {
+                if self.game.cur_world().is_none() {
                     return;
                 }
                 match minecraft_common::world::Chunk::deserialize(&data) {
                     Ok(chunk) => {
-                        let w = self.game.world.as_mut().unwrap();
+                        let dim = self.game.dimension;
+                        let w = self.game.dim_worlds.get_mut(&dim).unwrap();
                         w.chunks.insert((cx, cz), chunk);
                         self.game.dirty_chunks.insert((cx, cz));
                         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -1083,7 +1110,8 @@ impl App {
                 }
             }
             ServerMessage::ChunkUnload { cx, cz } => {
-                if let Some(w) = &mut self.game.world {
+                let dim = self.game.dimension;
+                if let Some(w) = self.game.dim_worlds.get_mut(&dim) {
                     w.chunks.remove(&(cx, cz));
                 }
                 self.chunk_meshes.remove(&(cx, cz));
@@ -1106,7 +1134,7 @@ impl App {
                     play_sound(&mut self.game, kind, vol);
                 }
             }
-            ServerMessage::PlayerJoined { player_id, username, skin_png, pos, yaw } => {
+            ServerMessage::PlayerJoined { player_id, username, skin_png, pos, yaw, dimension: _ } => {
                 if player_id != self.game.player_id {
                     let skin = if skin_png.is_empty() {
                         Skin::default_skin()
@@ -1223,6 +1251,30 @@ impl App {
                     self.game.furnace_open = None;
                 }
             }
+            ServerMessage::DimensionChange { dimension } => {
+                self.game.dimension = dimension;
+                if !self.game.dim_worlds.contains_key(&dimension) {
+                    let seed = if dimension == -1 {
+                        minecraft_common::worldgen::nether_seed(self.game.join_seed)
+                    } else {
+                        self.game.join_seed
+                    };
+                    let mut w = World::new(seed, self.game.join_version);
+                    w.nether = dimension == -1;
+                    self.game.dim_worlds.insert(dimension, w);
+                }
+                let keys: Vec<(i32, i32)> = self
+                    .game
+                    .dim_worlds
+                    .get(&dimension)
+                    .map(|w| w.chunks.keys().copied().collect())
+                    .unwrap_or_default();
+                for k in keys {
+                    self.game.dirty_chunks.insert(k);
+                }
+                self.game.dimension_loading_until = Some(Instant::now());
+                self.chunk_meshes.clear();
+            }
             ServerMessage::Chat { sender, text } => self.game.push_chat(&sender, &text),
             ServerMessage::System { text } => self.game.push_chat("Server", &text),
             ServerMessage::Correction { pos, vel, yaw, pitch } => {
@@ -1273,7 +1325,7 @@ impl App {
 
     fn set_block_local(&mut self, pos: BlockPos, id: u16) {
         let g = &mut self.game;
-        let Some(world) = &mut g.world else { return };
+        let Some(world) = g.cur_world_mut() else { return };
         let (cx, cz) = pos.chunk();
         if let Some(chunk) = world.chunks.get_mut(&(cx, cz)) {
             chunk.set_local(pos.x.rem_euclid(16), pos.y, pos.z.rem_euclid(16), id);
@@ -1305,7 +1357,7 @@ impl App {
 
     fn update(&mut self, dt: f32, egui_wants_keys: bool) {
         self.poll_network();
-        if !self.game.connected || self.game.world.is_none() {
+        if !self.game.connected || self.game.cur_world().is_none() {
             return;
         }
 
@@ -1321,12 +1373,14 @@ impl App {
             (self.game.body.pos.x.floor() as i32).div_euclid(16),
             (self.game.body.pos.z.floor() as i32).div_euclid(16),
         );
-        let has_body_chunk = self
-            .game
-            .world
-            .as_ref()
-            .map(|w| w.chunks.contains_key(&body_chunk))
-            .unwrap_or(false);
+        let has_body_chunk = {
+            let d = self.game.dimension;
+            self.game
+                .dim_worlds
+                .get(&d)
+                .map(|w| w.chunks.contains_key(&body_chunk))
+                .unwrap_or(false)
+        };
         if !has_body_chunk {
             self.game.sim_acc = 0.0;
             return;
@@ -1352,7 +1406,7 @@ impl App {
             self.game.pending_fly_toggle = false;
             let (mut body, mut flying, mode) = (self.game.body, self.game.flying, self.game.gamemode);
             {
-                let world = self.game.world.as_ref().unwrap();
+                let world = self.game.cur_world().unwrap();
                 physics::drive_body(world, &mut body, intent, mode, &mut flying, 0.05);
             }
             self.game.body = body;
@@ -1408,7 +1462,8 @@ impl App {
 
     fn update_targeting(&mut self, dt: f32, just_pressed: bool) {
         let g = &mut self.game;
-        let Some(world) = &g.world else { return };
+        let dim_now = g.dimension;
+        let Some(world) = g.dim_worlds.get(&dim_now) else { return };
         let eye = g.body.eye();
         let dir = physics::look_dir(g.body.yaw, g.body.pitch);
         let reach = anticheat::max_reach(g.gamemode);
@@ -1491,7 +1546,7 @@ impl App {
         let g = &mut self.game;
         let Some(hit) = g.target_hit else { return };
         if matches!(
-            g.world.as_ref().map(|w| w.get_block(hit.block)),
+            g.cur_world().map(|w| w.get_block(hit.block)),
             Some(block::LEVER | block::LEVER_ON | block::BUTTON | block::BUTTON_PRESSED)
         ) {
             if g.gamemode != GameMode::Spectator {
@@ -1502,7 +1557,7 @@ impl App {
             }
             return;
         }
-        if g.world.as_ref().map(|w| w.get_block(hit.block)) == Some(block::FURNACE) {
+        if g.cur_world().map(|w| w.get_block(hit.block)) == Some(block::FURNACE) {
             if g.gamemode != GameMode::Spectator {
                 if let Some(net) = &g.net {
                     net.send(&ClientMessage::OpenFurnace { pos: hit.block });
@@ -1596,9 +1651,11 @@ impl App {
         let Some(gpu) = &self.gpu else { return };
         if self.game.connected {
             let focus = self.game.body.pos;
+            let cur_dim = self.game.dimension;
+            let cur_world_ref = self.game.dim_worlds.get(&cur_dim);
             rebuild_chunk_meshes_from(
                 gpu,
-                self.game.world.as_ref(),
+                cur_world_ref,
                 &mut self.game.dirty_chunks,
                 &mut self.chunk_meshes,
                 focus,
@@ -3816,14 +3873,14 @@ fn ui_video(game: &mut Game, ctx: &egui::Context) {
                     if vanilla_button_small(ui, game, 252.0, g, true) {
                         game.graphics_fancy = !game.graphics_fancy;
                         // Dirty all chunk meshes so AO/fog changes apply now.
-                        for k in game.world.as_ref().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
+                        for k in game.cur_world().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
                             game.dirty_chunks.insert(k);
                         }
                     }
                     let s = if game.smooth_lighting { "Smooth Lighting: ON" } else { "Smooth Lighting: OFF" };
                     if vanilla_button_small(ui, game, 252.0, s, true) {
                         game.smooth_lighting = !game.smooth_lighting;
-                        for k in game.world.as_ref().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
+                        for k in game.cur_world().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
                             game.dirty_chunks.insert(k);
                         }
                     }
@@ -4637,6 +4694,30 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
         _ => {}
     }
 
+    // Dimension loading screen (vanilla shows "Loading terrain...").
+    if let Some(until) = game.dimension_loading_until {
+        if Instant::now() < until {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("dimension_loading"),
+            ));
+            painter.rect_filled(
+                ctx.screen_rect(),
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_black_alpha(190),
+            );
+            text_shadow_center(
+                &painter,
+                ctx.screen_rect().center(),
+                "Loading terrain...",
+                20.0,
+                egui::Color32::WHITE,
+            );
+        } else {
+            game.dimension_loading_until = None;
+        }
+    }
+
     // Crosshair (white with a black shadow pass, like the invert crosshair).
     if !game.menu_open && !game.inventory_open && !game.chat_open && game.health > 0.0 && game.screen == UiScreen::Game {
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -4789,8 +4870,7 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -10.0])
         .show(ctx, |ui| {
                         let eye_in_water = game
-                .world
-                .as_ref()
+                .cur_world()
                 .map(|w| {
                     let e = game.body.eye();
                     w.get_block(BlockPos::new(e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32))
@@ -5593,7 +5673,7 @@ ui.vertical_centered(|ui| {
 }
 
 fn minecraft_block_at(game: &Game, pos: BlockPos) -> u16 {
-    game.world.as_ref().map(|w| w.get_block(pos)).unwrap_or(0)
+    game.cur_world().map(|w| w.get_block(pos)).unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ //
@@ -5974,7 +6054,61 @@ impl App {
             self.game.demo_placed = true;
             self.game.demo_at = Some(Instant::now());
         }
-        if self.game.demo_circuit
+        if self.game.demo_portal
+            && self.game.connected
+            && self.game.demo_corrected
+            && !self.game.demo_placed
+        {
+            let feet = BlockPos::new(
+                self.game.body.pos.x.floor() as i32,
+                self.game.body.pos.y.floor() as i32,
+                self.game.body.pos.z.floor() as i32,
+            );
+            let fwd = physics::forward_flat(self.game.body.yaw);
+            let axis: (i32, i32) = if fwd.x.abs() >= fwd.z.abs() {
+                (if fwd.x >= 0.0 { 1 } else { -1 }, 0)
+            } else {
+                (0, if fwd.z >= 0.0 { 1 } else { -1 })
+            };
+            let col = |step: i32| (feet.x + axis.0 * step, feet.z + axis.1 * step);
+            let (c0, c1, c2, c3) = (col(2), col(3), col(4), col(5));
+            let eye = self.game.body.eye();
+            if let Some(net) = &self.game.net {
+                let mut send_place = |pos: BlockPos, face: u8, id: u16| {
+                    let centre = Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5);
+                    if eye.distance(centre) <= 5.9 {
+                        net.send(&ClientMessage::PlaceBlock { pos, face, block_id: id });
+                    }
+                };
+                for c in [c0, c1, c2, c3] {
+                    for dy in [-2, -1] {
+                        send_place(BlockPos::new(c.0, feet.y + dy, c.1), 1, block::STONE);
+                    }
+                }
+                // Bottom frame row.
+                for c in [c0, c1, c2, c3] {
+                    send_place(BlockPos::new(c.0, feet.y, c.1), 1, block::OBSIDIAN);
+                }
+                // Side columns.
+                for lvl in 1..=4 {
+                    send_place(BlockPos::new(c0.0, feet.y + lvl, c0.1), 1, block::OBSIDIAN);
+                    send_place(BlockPos::new(c3.0, feet.y + lvl, c3.1), 1, block::OBSIDIAN);
+                }
+                // Top row middle cells, chained from the far corner.
+                let face_toward_far: u8 = match axis {
+                    (1, 0) => 4,
+                    (-1, 0) => 5,
+                    (0, 1) => 2,
+                    _ => 3,
+                };
+                send_place(BlockPos::new(c2.0, feet.y + 4, c2.1), face_toward_far, block::OBSIDIAN);
+                send_place(BlockPos::new(c1.0, feet.y + 4, c1.1), face_toward_far, block::OBSIDIAN);
+            }
+            self.game.demo_lever = Some(BlockPos::new(c0.0, feet.y, c0.1));
+            self.game.demo_placed = true;
+            self.game.demo_at = Some(Instant::now());
+        }
+        if (self.game.demo_circuit || self.game.demo_portal)
             && self.game.demo_placed
             && !self.game.demo_toggled
             && self

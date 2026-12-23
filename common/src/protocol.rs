@@ -105,6 +105,7 @@ pub enum ServerMessage {
         version: TargetVersion,
         gamemode: GameMode,
         hardcore: bool,
+        dimension: i32,
         spawn: Vec3,
         inventory: Inventory,
         motd: String,
@@ -128,6 +129,7 @@ pub enum ServerMessage {
         skin_png: Vec<u8>,
         pos: Vec3,
         yaw: f32,
+        dimension: i32,
     },
     PlayerLeft {
         player_id: u32,
@@ -207,6 +209,9 @@ pub enum ServerMessage {
     },
     FurnaceClose {
         pos: BlockPos,
+    },
+    DimensionChange {
+        dimension: i32,
     },
 }
 
@@ -532,6 +537,7 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             version,
             gamemode,
             hardcore,
+            dimension,
             spawn,
             inventory,
             motd,
@@ -542,6 +548,7 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.u8(version.id_byte());
             w.u8(gamemode.id());
             w.bool_(*hardcore);
+            w.i32(*dimension);
             w.vec3(*spawn);
             w.inventory(inventory);
             w.string(motd);
@@ -568,6 +575,7 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             skin_png,
             pos,
             yaw,
+            dimension,
         } => {
             w.u8(0x85);
             w.u32(*player_id);
@@ -575,6 +583,7 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.bytes(&skin_png[..skin_png.len().min(MAX_SKIN_BYTES)]);
             w.vec3(*pos);
             w.f32(*yaw);
+            w.i32(*dimension);
         }
         ServerMessage::PlayerLeft { player_id } => {
             w.u8(0x86);
@@ -718,6 +727,10 @@ pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
             w.u8(0x95);
             w.blockpos(*pos);
         }
+        ServerMessage::DimensionChange { dimension } => {
+            w.u8(0x96);
+            w.i32(*dimension);
+        }
     }
     w.buf
 }
@@ -731,6 +744,8 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             version: TargetVersion::from_byte(r.u8()?).ok_or("bad version")?,
             gamemode: GameMode::from_id(r.u8()?).ok_or("bad gamemode")?,
             hardcore: r.bool_()?,
+            dimension: r.i32()?,
+
             spawn: r.vec3()?,
             inventory: r.inventory()?,
             motd: r.string()?,
@@ -751,6 +766,7 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             skin_png: r.bytes(MAX_SKIN_BYTES)?,
             pos: r.vec3()?,
             yaw: r.f32()?,
+            dimension: r.i32()?,
         },
         0x86 => ServerMessage::PlayerLeft { player_id: r.u32()? },
         0x87 => ServerMessage::PlayerMoved {
@@ -839,6 +855,7 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMessage, String> {
             }
         }
         0x95 => ServerMessage::FurnaceClose { pos: r.blockpos()? },
+        0x96 => ServerMessage::DimensionChange { dimension: r.i32()? },
         other => return Err(format!("unknown server message id {other:#x}")),
     })
 }
@@ -926,6 +943,7 @@ mod tests {
                 version: TargetVersion::Modern264,
                 gamemode: GameMode::Creative,
                 hardcore: true,
+                dimension: 0,
                 spawn: Vec3::new(0.5, 70.0, 0.5),
                 inventory: inv.clone(),
                 motd: "hello".into(),
@@ -939,6 +957,7 @@ mod tests {
                 skin_png: vec![1],
                 pos: Vec3::ZERO,
                 yaw: 0.0,
+                dimension: -1,
             },
             ServerMessage::PlayerLeft { player_id: 8 },
             ServerMessage::PlayerMoved {
@@ -976,6 +995,7 @@ mod tests {
                 burn_progress: 0.9,
             },
             ServerMessage::FurnaceClose { pos: BlockPos::new(1, 64, 2) },
+            ServerMessage::DimensionChange { dimension: -1 },
         ];
         for m in msgs {
             let bytes = encode_server(&m);

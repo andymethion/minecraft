@@ -223,6 +223,11 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
         "redstone_lamp" => [150, 90, 70, 255],
         "redstone_lamp_on" => [255, 190, 90, 255],
         "door" => [160, 120, 70, 255],
+        "netherrack" => [111, 63, 63, 255],
+        "soul_sand" => [84, 64, 52, 255],
+        "nether_bricks" => [70, 28, 28, 255],
+        "magma" => [120, 40, 20, 255],
+        "nether_portal" => [120, 40, 180, 200],
         "calcite" => [226, 226, 221, 255],
         "polished_calcite" => [218, 218, 212, 255],
         "chiseled_packed_ice" => [138, 183, 230, 255],
@@ -592,6 +597,37 @@ pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
             rect(&mut img, 10, 4, 12, 10, [40, 34, 28, 255]); // window
             px(&mut img, 26, 17, [210, 210, 210, 255]); // handle
             px(&mut img, 26, 18, [210, 210, 210, 255]);
+        }
+        "netherrack" => {
+            blob(&mut img, &mut rng, [88, 46, 46, 255], 12, 3);
+            blob(&mut img, &mut rng, [140, 82, 74, 255], 8, 2);
+            stone_overlay(&mut img, &mut rng, [70, 34, 34, 255], [150, 92, 84, 255]);
+        }
+        "soul_sand" => {
+            blob(&mut img, &mut rng, [66, 48, 38, 255], 8, 3);
+            for _ in 0..5 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                rect(&mut img, x, y, 2, 3, [40, 30, 24, 255]);
+            }
+        }
+        "nether_bricks" => brickify(&mut img, &mut rng, [74, 30, 30, 255], [40, 16, 16, 255]),
+        "magma" => {
+            blob(&mut img, &mut rng, [200, 90, 30, 255], 10, 3);
+            blob(&mut img, &mut rng, [240, 150, 50, 255], 6, 2);
+            crack(&mut img, &mut rng, [60, 16, 8, 255], 20);
+        }
+        "nether_portal" => {
+            for y in 0..s {
+                for x in 0..s {
+                    let band = ((x as f32 * 0.4).sin() + (y as f32 * 0.3).cos()).abs();
+                    if band > 1.2 {
+                        px(&mut img, x, y, [190, 110, 240, 210]);
+                    } else if band > 0.7 {
+                        px(&mut img, x, y, [150, 70, 210, 205]);
+                    }
+                }
+            }
         }
         "clay" => {
             blob(&mut img, &mut rng, [146, 152, 166, 255], 8, 3);

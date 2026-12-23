@@ -285,6 +285,17 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: 
                         shear_z: 0.0,
                         tile: Some("stone"),
                     }],
+                    block::NETHER_PORTAL => {
+                        let along_x = world.get_block(minecraft_common::world::BlockPos::new(wx + 1, y, wz))
+                            == block::NETHER_PORTAL
+                            || world.get_block(minecraft_common::world::BlockPos::new(wx - 1, y, wz))
+                                == block::NETHER_PORTAL;
+                        vec![if along_x {
+                            BoxSpec { min: [0.0, 0.0, 0.469], size: [1.0, 1.0, 0.0625], shear_z: 0.0, tile: None }
+                        } else {
+                            BoxSpec { min: [0.469, 0.0, 0.0], size: [0.0625, 1.0, 1.0], shear_z: 0.0, tile: None }
+                        }]
+                    }
                     _ => vec![cube(None)],
                 };
 
@@ -546,6 +557,9 @@ pub fn block_color(id: u16) -> [u8; 3] {
         block::ITEM_RAW_GOLD => [245, 215, 110],
         block::ITEM_DIAMOND => [95, 242, 232],
         block::ITEM_GOLD_INGOT => [252, 218, 90],
+        block::ITEM_FLINT_AND_STEEL => [180, 180, 190],
+        block::ITEM_FLINT => [40, 40, 48],
+        block::ITEM_GOLD_NUGGET => [252, 218, 90],
         block::REDSTONE_WIRE => [160, 30, 30],
         block::REDSTONE_WIRE_ON => [255, 70, 40],
         block::REDSTONE_LAMP => [150, 90, 70],
@@ -729,6 +743,7 @@ pub fn mob_skin(kind: MobKind) -> Skin {
         MobKind::Sheep => [232, 232, 232, 255],
         MobKind::Chicken => [242, 242, 242, 255],
         MobKind::Zombie => [96, 140, 80, 255],
+        MobKind::PiglinZombie => [196, 140, 120, 255],
     };
     mob_rect(&mut img, 0, 0, w, h, base);
     // Head front region is (8,8)-(16,16) in the classic layout.
@@ -778,6 +793,17 @@ pub fn mob_skin(kind: MobKind) -> Skin {
             mob_rect(&mut img, 11, 15, 2, 2, [208, 48, 48, 255]);
             mob_rect(&mut img, 11, 8, 2, 2, [208, 48, 48, 255]);
             mob_rect(&mut img, 13, 8, 1, 1, [208, 48, 48, 255]);
+        }
+        MobKind::PiglinZombie => {
+            eye(&mut img, 10, 10);
+            eye(&mut img, 13, 10);
+            mob_rect(&mut img, 10, 13, 4, 3, [222, 158, 140, 255]);
+            mob_rect(&mut img, 11, 14, 1, 1, [120, 70, 60, 255]);
+            mob_rect(&mut img, 13, 14, 1, 1, [120, 70, 60, 255]);
+            // Brown torso cloth + dark legs.
+            mob_rect(&mut img, 16, 16, 24, 16, [110, 76, 48, 255]);
+            mob_rect(&mut img, 4, 16, 8, 16, [70, 52, 40, 255]);
+            mob_rect(&mut img, 16, 48 - 32, 8, 16, [70, 52, 40, 255]);
         }
         MobKind::Zombie => {}
     }

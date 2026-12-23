@@ -441,6 +441,276 @@ fn server_handshake_and_chunks() {
         assert!(lamp_on, "lamp did not light after lever flip");
     }
 
+    // Nether portal (creative): build an obsidian frame on the
+    // platform row, ignite it, step in, expect dimension travel
+    // to the Nether and back.
+    {
+        use minecraft_common::block as b;
+        use minecraft_common::world::BlockPos;
+        fn send_idle(stream: &mut TcpStream, pos: minecraft_common::Vec3) {
+            let idle = encode_client(&ClientMessage::MoveInput {
+                seq: 970,
+                forward: 0.0,
+                strafe: 0.0,
+                jump: false,
+                sneak: false,
+                sprint: false,
+                fly_up: false,
+                fly_down: false,
+                fly_toggle: false,
+                yaw: 0.0,
+                pitch: 0.0,
+                client_pos: pos,
+            });
+            write_frame(stream, &idle).unwrap();
+            stream.flush().unwrap();
+        }
+        fn try_place_f(
+            stream: &mut TcpStream,
+            my_pos: minecraft_common::Vec3,
+            pos: BlockPos,
+            face: u8,
+            want: u16,
+            id: u16,
+        ) -> Option<u16> {
+            send_idle(stream, my_pos);
+            let place = encode_client(&ClientMessage::PlaceBlock {
+                pos,
+                face,
+                block_id: want,
+            });
+            write_frame(stream, &place).unwrap();
+            stream.flush().unwrap();
+            let mut last: Option<u16> = None;
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                match read_frame(stream) {
+                    Ok(Some(frame)) => {
+                        if let ServerMessage::BlockUpdate { pos: p, block_id } =
+                            decode_server(&frame).unwrap()
+                        {
+                            if p == pos {
+                                last = Some(block_id);
+                                if block_id == id {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => panic!("server closed during portal build"),
+                    Err(_) => break,
+                }
+            }
+            if std::env::var("RS_DEBUG").is_ok() { eprintln!("[rs-test] place_f want={want} face={face} at {pos:?} -> last={last:?}"); }
+            last
+        };
+
+        let feet = BlockPos::new(
+            my_pos.x.floor() as i32,
+            my_pos.y.floor() as i32,
+            my_pos.z.floor() as i32,
+        );
+        stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        // Flatten a candidate row deterministically using the
+        // generator's own heights: break protrusions above the
+        // platform level, then fill stone up to it, then frame.
+        fn break_block(
+            stream: &mut TcpStream,
+            my_pos: minecraft_common::Vec3,
+            pos: BlockPos,
+        ) -> Option<u16> {
+            send_idle(stream, my_pos);
+            let start = encode_client(&ClientMessage::StartMining { pos });
+            write_frame(stream, &start).unwrap();
+            let finish = encode_client(&ClientMessage::FinishMining { pos, face: 1 });
+            write_frame(stream, &finish).unwrap();
+            stream.flush().unwrap();
+            let mut last: Option<u16> = None;
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                match read_frame(stream) {
+                    Ok(Some(frame)) => {
+                        if let ServerMessage::BlockUpdate { pos: p, block_id } =
+                            decode_server(&frame).unwrap()
+                        {
+                            if p == pos {
+                                last = Some(block_id);
+                                if block_id == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => panic!("server closed during flatten"),
+                    Err(_) => break,
+                }
+            }
+            last
+        };
+        let mut built: Option<(i32, i32)> = None; // (bx, pz)
+        'rows: for (ox, oz) in [(1, 0), (2, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (2, 1), (1, -1)] {
+            let bx = feet.x + ox;
+            let pz = feet.z + oz;
+            // Stand right above the candidate row so placement LOS
+            // rays are short and clear of the intervening ridge.
+            {
+                let target = minecraft_common::Vec3::new(bx as f32 + 1.5, (feet.y + 1) as f32, pz as f32 + 0.5);
+                let tp = encode_client(&ClientMessage::Chat {
+                    text: format!("/tp {} {} {}", target.x, target.y, target.z),
+                });
+                write_frame(&mut stream, &tp).unwrap();
+                stream.flush().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    match read_frame(&mut stream) {
+                        Ok(Some(frame)) => {
+                            if let ServerMessage::Correction { pos, .. } =
+                                decode_server(&frame).unwrap()
+                            {
+                                my_pos = pos;
+                                if pos.distance(target) < 0.01 {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => panic!("server closed during portal tp"),
+                        Err(_) => {}
+                    }
+                }
+                send_idle(&mut stream, my_pos);
+            }
+            let hs: Vec<i32> = (0..4)
+                .map(|i| minecraft_common::worldgen::terrain_height(4242, bx + i, pz))
+                .collect();
+            if hs.iter().any(|h| *h < feet.y - 3 || *h > feet.y - 1) {
+                continue;
+            }
+            for cx in bx..=bx + 3 {
+                for lvl in (0..=4).rev() {
+                    let _ = break_block(&mut stream, my_pos, BlockPos::new(cx, feet.y + lvl, pz));
+                }
+            }
+            for (i, h) in hs.iter().enumerate() {
+                for y in (*h + 1)..feet.y {
+                    let _ = try_place_f(
+                        &mut stream,
+                        my_pos,
+                        BlockPos::new(bx + i as i32, y, pz),
+                        1,
+                        b::STONE,
+                        b::STONE,
+                    );
+                }
+            }
+            let by = feet.y;
+            // Far-to-near: earlier obsidian would block the LOS ray
+            // to later supports when placing west-to-east.
+            for x in (bx..=bx + 3).rev() {
+                if try_place_f(&mut stream, my_pos, BlockPos::new(x, by, pz), 1, b::OBSIDIAN, b::OBSIDIAN)
+                    != Some(b::OBSIDIAN)
+                {
+                    continue 'rows;
+                }
+            }
+            for lvl in 1..=4 {
+                for x in [bx + 3, bx] {
+                    if try_place_f(&mut stream, my_pos, BlockPos::new(x, by + lvl, pz), 1, b::OBSIDIAN, b::OBSIDIAN)
+                        != Some(b::OBSIDIAN)
+                    {
+                        continue 'rows;
+                    }
+                }
+            }
+            for x in [bx + 2, bx + 1] {
+                if try_place_f(&mut stream, my_pos, BlockPos::new(x, by + 4, pz), 4, b::OBSIDIAN, b::OBSIDIAN)
+                    != Some(b::OBSIDIAN)
+                {
+                    continue 'rows;
+                }
+            }
+            built = Some((bx, pz));
+            break;
+        }
+        let (bx, pz) = built.expect("could not build a portal frame near spawn");
+        let by = feet.y;
+        // Ignite (creative exception in this build).
+        send_idle(&mut stream, my_pos);
+        let ignite = encode_client(&ClientMessage::InteractBlock {
+            pos: BlockPos::new(bx, by, pz),
+        });
+        write_frame(&mut stream, &ignite).unwrap();
+        stream.flush().unwrap();
+        let interior = BlockPos::new(bx + 1, by + 1, pz);
+        let mut lit = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !lit && std::time::Instant::now() < deadline {
+            let frame = read_frame(&mut stream).expect("frame").expect("server closed");
+            if let ServerMessage::BlockUpdate { pos, block_id } = decode_server(&frame).unwrap() {
+                if pos == interior && block_id == b::NETHER_PORTAL {
+                    lit = true;
+                }
+            }
+        }
+        assert!(lit, "portal did not ignite");
+
+        // Step in via /tp, then wait for the dimension change.
+        let tp = encode_client(&ClientMessage::Chat {
+            text: format!("/tp {} {} {}", bx + 1, by + 1, pz),
+        });
+        write_frame(&mut stream, &tp).unwrap();
+        stream.flush().unwrap();
+        let mut to_nether = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !to_nether && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => {
+                    if let ServerMessage::DimensionChange { dimension } =
+                        decode_server(&frame).unwrap()
+                    {
+                        to_nether = dimension == -1;
+                    }
+                }
+                Ok(None) => panic!("server closed before nether travel"),
+                Err(_) => {}
+            }
+        }
+        assert!(to_nether, "player did not travel to the Nether");
+
+        // Nether chunks should stream in now.
+        let mut got_chunk = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !got_chunk && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => {
+                    if matches!(decode_server(&frame).unwrap(), ServerMessage::ChunkData { .. }) {
+                        got_chunk = true;
+                    }
+                }
+                Ok(None) => panic!("server closed in nether"),
+                Err(_) => {}
+            }
+        }
+        assert!(got_chunk, "no nether chunks streamed after travel");
+
+        // Standing in the nether portal brings us back after cooldown.
+        let mut back = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !back && std::time::Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) => {
+                    if let ServerMessage::DimensionChange { dimension } =
+                        decode_server(&frame).unwrap()
+                    {
+                        back = dimension == 0;
+                    }
+                }
+                Ok(None) => panic!("server closed awaiting return"),
+                Err(_) => {}
+            }
+        }
+        assert!(back, "player did not return to the Overworld");
+    }
+
     // A second player joins: the first must be told about them (and
     // about their skin placeholder), proving broadcast multiplayer.
     let mut stream2 = TcpStream::connect(addr).unwrap();

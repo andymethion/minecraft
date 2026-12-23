@@ -56,6 +56,11 @@ pub const LEVER: u16 = 45;
 pub const LEVER_ON: u16 = 46;
 pub const BUTTON: u16 = 47;
 pub const BUTTON_PRESSED: u16 = 48;
+pub const NETHERRACK: u16 = 49;
+pub const SOUL_SAND: u16 = 50;
+pub const NETHER_BRICK: u16 = 51;
+pub const MAGMA_BLOCK: u16 = 52;
+pub const NETHER_PORTAL: u16 = 53;
 
 // Item IDs (non-block items share the stack ID space, >= 1000).
 pub const ITEM_STICK: u16 = 1000;
@@ -85,6 +90,9 @@ pub const ITEM_RAW_IRON: u16 = 1023;
 pub const ITEM_RAW_GOLD: u16 = 1024;
 pub const ITEM_DIAMOND: u16 = 1025;
 pub const ITEM_GOLD_INGOT: u16 = 1026;
+pub const ITEM_FLINT_AND_STEEL: u16 = 1027;
+pub const ITEM_FLINT: u16 = 1028;
+pub const ITEM_GOLD_NUGGET: u16 = 1029;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDef {
@@ -189,6 +197,11 @@ pub const DEFS: &[BlockDef] = &[
     d(LEVER_ON, "minecraft:lever", "Lever (on)", false, false, false, 0.3, Some(69), false, "stone", "stone", "stone"),
     d(BUTTON, "minecraft:stone_button", "Stone Button", false, false, false, 0.3, None, false, "stone", "stone", "stone"),
     d(BUTTON_PRESSED, "minecraft:stone_button", "Stone Button (pressed)", false, false, false, 0.3, Some(143), false, "stone", "stone", "stone"),
+    d(NETHERRACK, "minecraft:netherrack", "Netherrack", true, true, false, 0.4, Some(87), false, "netherrack", "netherrack", "netherrack"),
+    d(SOUL_SAND, "minecraft:soul_sand", "Soul Sand", true, true, false, 0.5, Some(88), false, "soul_sand", "soul_sand", "soul_sand"),
+    d(NETHER_BRICK, "minecraft:nether_bricks", "Nether Bricks", true, true, false, 2.0, Some(112), false, "nether_bricks", "nether_bricks", "nether_bricks"),
+    d(MAGMA_BLOCK, "minecraft:magma_block", "Magma Block", true, true, false, 0.5, Some(152), true, "magma", "magma", "magma"),
+    d(NETHER_PORTAL, "minecraft:nether_portal", "Nether Portal", false, false, false, 100.0, Some(119), false, "nether_portal", "nether_portal", "nether_portal"),
     // Items (not placeable blocks): solid=false, tiles resolve to "missing".
     d(ITEM_STICK, "minecraft:stick", "Stick", false, false, false, 0.0, Some(280), false, "missing", "missing", "missing"),
     d(ITEM_WOODEN_PICKAXE, "minecraft:wooden_pickaxe", "Wooden Pickaxe", false, false, false, 0.0, Some(274), false, "missing", "missing", "missing"),
@@ -217,6 +230,9 @@ pub const DEFS: &[BlockDef] = &[
     d(ITEM_RAW_GOLD, "minecraft:raw_gold", "Raw Gold", false, false, false, 0.0, None, true, "missing", "missing", "missing"),
     d(ITEM_DIAMOND, "minecraft:diamond", "Diamond", false, false, false, 0.0, Some(264), false, "missing", "missing", "missing"),
     d(ITEM_GOLD_INGOT, "minecraft:gold_ingot", "Gold Ingot", false, false, false, 0.0, Some(266), false, "missing", "missing", "missing"),
+    d(ITEM_FLINT_AND_STEEL, "minecraft:flint_and_steel", "Flint and Steel", false, false, false, 0.0, Some(259), false, "missing", "missing", "missing"),
+    d(ITEM_FLINT, "minecraft:flint", "Flint", false, false, false, 0.0, Some(287), false, "missing", "missing", "missing"),
+    d(ITEM_GOLD_NUGGET, "minecraft:gold_nugget", "Gold Nugget", false, false, false, 0.0, Some(371), false, "missing", "missing", "missing"),
 ];
 
 pub fn def(id: u16) -> Option<&'static BlockDef> {

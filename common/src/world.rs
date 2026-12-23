@@ -164,6 +164,7 @@ pub struct World {
     pub version: TargetVersion,
     pub gamemode: crate::player::GameMode,
     pub hardcore: bool,
+    pub nether: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
     /// Player edits over generated terrain (persisted).
     pub diffs: HashMap<BlockPos, u16>,
@@ -176,6 +177,7 @@ impl World {
             version,
             gamemode: crate::player::GameMode::Survival,
             hardcore: false,
+            nether: false,
             chunks: HashMap::new(),
             diffs: HashMap::new(),
         }
@@ -183,7 +185,11 @@ impl World {
 
     pub fn ensure_chunk(&mut self, cx: i32, cz: i32) -> &mut Chunk {
         if !self.chunks.contains_key(&(cx, cz)) {
-            let mut chunk = worldgen::generate_chunk(self.seed, self.version, cx, cz);
+            let mut chunk = if self.nether {
+                worldgen::generate_nether_chunk(self.seed, self.version, cx, cz)
+            } else {
+                worldgen::generate_chunk(self.seed, self.version, cx, cz)
+            };
             // Replay saved edits inside this chunk.
             let keys: Vec<BlockPos> = self
                 .diffs

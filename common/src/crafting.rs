@@ -123,6 +123,14 @@ pub const RECIPES: &[Recipe] = &[
         symbols: &[('I', ITEM_IRON_INGOT)],
     },
     Recipe {
+        id: 15,
+        output_id: ITEM_FLINT_AND_STEEL,
+        output_count: 1,
+        inputs: &[(ITEM_IRON_INGOT, 1), (ITEM_FLINT, 1)],
+        pattern: &["IF"],
+        symbols: &[('I', ITEM_IRON_INGOT), ('F', ITEM_FLINT)],
+    },
+    Recipe {
         id: 14,
         output_id: ITEM_IRON_BOOTS,
         output_count: 1,
