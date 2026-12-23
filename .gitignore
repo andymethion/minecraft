@@ -6,3 +6,5 @@
 /resourcepacks/*.zip
 /resourcepacks/*/
 !/resourcepacks/.gitkeep
+!/resourcepacks/default-faithful32
+!/resourcepacks/default-faithful32/**

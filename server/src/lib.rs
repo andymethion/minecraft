@@ -1176,7 +1176,11 @@ impl Engine {
                     }
                 }
             }
-            // Bound work per tick to keep 20 TPS on weak machines.
+            // Nearest chunks first (the player's own chunk must
+            // arrive immediately or their client falls through the
+            // not-yet-loaded local world), bounded per tick to
+            // keep 20 TPS on weak machines.
+            to_send.sort_by_key(|c| (c.0 - pcx).abs() + (c.1 - pcz).abs());
             to_send.truncate(8);
             for (cx, cz) in to_send {
                 let data = self.world.serialize_chunk(cx, cz);

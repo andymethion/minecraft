@@ -79,9 +79,11 @@ mort définitive → spectateur permanent.
   1.8.9 (`textures/blocks/`) **et** moderne (`textures/block/`)
   reconnus. Déposez par exemple un pack **Faithful 32×** dans
   `./resourcepacks/` : il est détecté au démarrage et remplace
-  l'atlas par défaut. Le pack par défaut embarqué est un atlas
-  **32× généré en code** (originaux procéduraux à la densité
-  Faithful — les assets Mojang/Faithful ne sont pas redistribués).
+  l'atlas par défaut. **Par défaut, le pack embarqué est un
+  sous-ensemble Faithful 32×** (textures officielles du pack
+  Faithful-32x-Java, liste exacte dans `common/src/faithful.rs`) ;
+  les tuiles absentes de ce pack retombent sur des textures
+  générées en code.
   Packs de mods/modpacks : hors scope v1.
 
 ## Performance & anti-triche (v1)
@@ -114,6 +116,10 @@ authentification comptes Microsoft en mode online, meshing glouton.
 ```sh
 cargo test            # commun + handshake serveur réel (TCP loopback)
 ```
+
+Textures par défaut : **Faithful 32×** par l'équipe Faithful Resource
+Pack — https://faithfulpack.net (licence Faithful v4, copie dans
+`resourcepacks/default-faithful32/LICENSE.txt`)
 
 Note juridique : projet de réimplémentation indépendant, sans assets
 Mojang. « Minecraft » est une marque de Mojang AB/Microsoft.

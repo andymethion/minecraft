@@ -8,6 +8,7 @@
 
 pub mod anticheat;
 pub mod block;
+pub mod faithful;
 pub mod physics;
 pub mod player;
 pub mod protocol;

@@ -136,6 +136,11 @@ fn select_resource_pack(cli: &Cli) -> ResourcePackInfo {
     }
     for dir in &dirs {
         for candidate in discover_packs(dir) {
+            // The shipped Faithful subset is embedded in the binary
+            // (see common::faithful); don't also treat it as a user pack.
+            if candidate.file_name().map(|n| n == "default-faithful32").unwrap_or(false) {
+                continue;
+            }
             match load_pack(&candidate) {
                 Ok(info) => {
                     log_pack(&info, cli.version);
@@ -146,7 +151,7 @@ fn select_resource_pack(cli: &Cli) -> ResourcePackInfo {
         }
     }
     ResourcePackInfo {
-        name: "Built-in 32x (generated, Faithful-scale)".into(),
+        name: "Faithful 32× (intégré par défaut)".into(),
         ..Default::default()
     }
 }
@@ -894,7 +899,26 @@ impl App {
         }
 
         let pos_before_sim = self.game.body.pos;
-        // Fixed-step simulation + input reporting at 20 Hz.
+        // Fixed-step simulation + input reporting at 20 Hz. Until
+        // the chunk we stand in has arrived, the local world is all
+        // air and simulating would drop the player through the
+        // world (then get snapped back by corrections in a loop).
+        // Hold position (the server's authoritative body is parked
+        // on solid ground) and discard the accumulated time.
+        let body_chunk = (
+            (self.game.body.pos.x.floor() as i32).div_euclid(16),
+            (self.game.body.pos.z.floor() as i32).div_euclid(16),
+        );
+        let has_body_chunk = self
+            .game
+            .world
+            .as_ref()
+            .map(|w| w.chunks.contains_key(&body_chunk))
+            .unwrap_or(false);
+        if !has_body_chunk {
+            self.game.sim_acc = 0.0;
+            return;
+        }
         self.game.sim_acc += dt;
         let mut steps = 0;
         while self.game.sim_acc >= 0.05 && steps < 5 {
@@ -1647,11 +1671,11 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                             ui.add(egui::TextEdit::singleline(&mut game.username).desired_width(440.0));
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Skin PNG");
+                            ui.label("Skin (joueur)");
                             ui.add(
                                 egui::TextEdit::singleline(&mut game.skin_text)
                                     .desired_width(420.0)
-                                    .hint_text("64×64 / 64×32 — vide = défaut"),
+                                    .hint_text("fichier PNG — vide = Steve par défaut"),
                             );
                         });
                         ui.label("Édition ciblée");
@@ -1764,7 +1788,7 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                         });
                         ui.separator();
                         ui.small(format!("Resource pack : {}", game.pack_name));
-                        ui.small("Dépose un pack (ex. Faithful 32× .zip) dans ./resourcepacks/ : il remplacera l'atlas 32× intégré au prochain lancement.");
+                        ui.small("Pack par défaut : Faithful 32× intégré. Dépose un autre pack (.zip) dans ./resourcepacks/ pour le remplacer au prochain lancement.");
                         ui.small("Contrôles : ZQSD + souris · Espace sauter (double-tap = voler) · E inventaire · T chat · Échap menu · F3 debug");
                     });
             });
@@ -2000,7 +2024,11 @@ impl ApplicationHandler for App {
             // passed through a thread-local-free path: App.atlas_prebuilt.
             crate::prebuilt_pack_info()
         };
-        let atlas = build_atlas(&pack_info.textures);
+        let mut atlas_overrides = minecraft_common::faithful::embedded_textures();
+        for (k, v) in &pack_info.textures {
+            atlas_overrides.insert(k.clone(), v.clone());
+        }
+        let atlas = build_atlas(&atlas_overrides);
         let _ = pack_info;
         let gpu = init_gpu(window.clone(), atlas);
         let egui_state = egui_winit::State::new(
