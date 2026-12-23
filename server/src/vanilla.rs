@@ -468,6 +468,91 @@ pub fn chunk_data_packet(cx: i32, cz: i32, chunk: &Chunk) -> Vec<u8> {
     p
 }
 
+
+// ------------------------------------------------------------------ //
+// Container / furnace GUI packets (1.8.9 clientbound)
+// ------------------------------------------------------------------ //
+
+/// Numeric item id this build shows for a stack in 1.8.9 clients.
+pub fn legacy_item_id(id: u16) -> Option<u16> {
+    block::def(id).and_then(|d| d.legacy_id).or_else(|| match id {
+        block::ITEM_RAW_IRON => Some(15),
+        block::ITEM_RAW_GOLD => Some(14),
+        _ => None,
+    })
+}
+
+pub fn write_slot189(out: &mut Vec<u8>, stack: &Option<(u16, u8)>) {
+    match stack {
+        Some((id, count)) => match legacy_item_id(*id) {
+            Some(lid) => {
+                out.extend_from_slice(&(lid as i16).to_be_bytes());
+                out.push(*count);
+                out.extend_from_slice(&0i16.to_be_bytes()); // damage
+                out.push(0); // no NBT compound
+            }
+            None => out.extend_from_slice(&(-1i16).to_be_bytes()),
+        },
+        None => out.extend_from_slice(&(-1i16).to_be_bytes()),
+    }
+}
+
+pub fn open_window_packet(window: u8, inventory_type: &str, title: &str, slot_count: u8) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x2d);
+    p.push(window);
+    write_string(&mut p, inventory_type);
+    write_string(&mut p, &format!("{{\"text\":\"{}\"}}", escape_json(title)));
+    p.push(slot_count);
+    p.extend_from_slice(&0i32.to_be_bytes()); // entity id (unused)
+    p
+}
+
+pub fn close_window_packet(window: u8) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x2e);
+    p.push(window);
+    p
+}
+
+pub fn set_slot_packet(window: u8, slot: i16, stack: &Option<(u16, u8)>) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x2f);
+    p.push(window);
+    p.extend_from_slice(&slot.to_be_bytes());
+    write_slot189(&mut p, stack);
+    p
+}
+
+pub fn window_items_packet(window: u8, slots: &[Option<(u16, u8)>]) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x30);
+    p.push(window);
+    p.extend_from_slice(&(slots.len() as i16).to_be_bytes());
+    for s in slots {
+        write_slot189(&mut p, s);
+    }
+    p
+}
+
+pub fn window_property_packet(window: u8, property: i16, value: i16) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x31);
+    p.push(window);
+    p.extend_from_slice(&property.to_be_bytes());
+    p.extend_from_slice(&value.to_be_bytes());
+    p
+}
+
+pub fn confirm_transaction_packet(window: u8, action: i16, accepted: bool) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, 0x32);
+    p.push(window);
+    p.extend_from_slice(&action.to_be_bytes());
+    p.push(accepted as u8);
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

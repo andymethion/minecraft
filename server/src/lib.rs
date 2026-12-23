@@ -156,6 +156,9 @@ struct VanillaSession {
     config_stage: u8,
     teleport_id: i32,
     container_state: i32,
+    furnace_window: i32,
+    furnace_pos: Option<BlockPos>,
+    next_window: i32,
     last_center: Option<(i32, i32)>,
     player_uuids: HashMap<u32, [u8; 16]>,
     target: Option<Vec3>,
@@ -180,6 +183,9 @@ impl Default for VanillaSession {
             config_stage: 0,
             teleport_id: 0,
             container_state: 0,
+            furnace_window: 0,
+            furnace_pos: None,
+            next_window: 1,
             last_center: None,
             player_uuids: HashMap::new(),
             target: None,
@@ -1058,6 +1064,404 @@ impl Engine {
 
     /// Translate one custom-protocol server message into zero or
     /// more vanilla 1.8.9 play packets for this connection.
+    // ------------------------------------------------------------------ //
+    // Vanilla container helpers (shared slot-location model)
+    //
+    // Internal locations: 0..=35 inventory (0..9 hotbar, 9..36 main),
+    // 40 furnace input, 41 furnace fuel, 42 furnace output,
+    // 50 cursor, 60..=63 armor (helmet, chestplate, leggings, boots).
+    // ------------------------------------------------------------------ //
+
+    fn stack_tuple(s: &Option<ItemStack>) -> Option<(u16, u8)> {
+        s.map(|st| (st.block_id, st.count))
+    }
+
+    /// 1.8.9 player window (0): 45 slots in vanilla order.
+    fn window0_slots189(&self, pid: u32) -> Vec<Option<(u16, u8)>> {
+        let mut out: Vec<Option<(u16, u8)>> = vec![None; 45];
+        if let Some(p) = self.players.get(&pid) {
+            for i in 0..4 {
+                out[5 + i] = Self::stack_tuple(&p.armor[i]);
+            }
+            for i in 9..36 {
+                out[i] = Self::stack_tuple(&p.inventory.slots[i]);
+            }
+            for i in 0..9 {
+                out[36 + i] = Self::stack_tuple(&p.inventory.slots[i]);
+            }
+        }
+        out
+    }
+
+    /// 1.8.9 furnace window (39): 0 result, 1 fuel, 2 input,
+    /// 3..30 main inventory, 30..39 hotbar.
+    fn furnace_slots189(&self, pid: u32) -> Vec<Option<(u16, u8)>> {
+        let mut out: Vec<Option<(u16, u8)>> = vec![None; 39];
+        let open = self.players.get(&pid).and_then(|p| p.open_furnace);
+        if let Some((dim, pos)) = open {
+            if let Some(f) = self.furnaces.get(&(dim, pos)) {
+                out[0] = Self::stack_tuple(&f.output);
+                out[1] = Self::stack_tuple(&f.fuel);
+                out[2] = Self::stack_tuple(&f.input);
+            }
+        }
+        if let Some(p) = self.players.get(&pid) {
+            for i in 9..36 {
+                out[3 + (i - 9)] = Self::stack_tuple(&p.inventory.slots[i]);
+            }
+            for i in 0..9 {
+                out[30 + i] = Self::stack_tuple(&p.inventory.slots[i]);
+            }
+        }
+        out
+    }
+
+    /// Modern (26.4) player window (0): 46 slots in container order.
+    fn window0_slots264(&self, pid: u32) -> Vec<(u16, u8)> {
+        let mut out: Vec<(u16, u8)> = vec![(block::AIR, 0); 46];
+        if let Some(p) = self.players.get(&pid) {
+            let conv = |s: &Option<ItemStack>| -> (u16, u8) {
+                match s {
+                    Some(st) => (st.block_id, st.count),
+                    None => (block::AIR, 0),
+                }
+            };
+            for i in 9..36 {
+                out[i] = conv(&p.inventory.slots[i]);
+            }
+            for i in 0..9 {
+                out[36 + i] = conv(&p.inventory.slots[i]);
+            }
+            out[5] = conv(&p.armor[3]); // boots
+            out[6] = conv(&p.armor[2]); // leggings
+            out[7] = conv(&p.armor[1]); // chestplate
+            out[8] = conv(&p.armor[0]); // helmet
+        }
+        out
+    }
+
+    /// Modern furnace window (39): 0 ingredient, 1 fuel, 2 output,
+    /// 3..30 main inventory, 30..39 hotbar.
+    fn furnace_slots264(&self, pid: u32) -> Vec<(u16, u8)> {
+        let mut out: Vec<(u16, u8)> = vec![(block::AIR, 0); 39];
+        let open = self.players.get(&pid).and_then(|p| p.open_furnace);
+        if let Some((dim, pos)) = open {
+            if let Some(f) = self.furnaces.get(&(dim, pos)) {
+                out[0] = match f.input {
+                    Some(s) => (s.block_id, s.count),
+                    None => (block::AIR, 0),
+                };
+                out[1] = match f.fuel {
+                    Some(s) => (s.block_id, s.count),
+                    None => (block::AIR, 0),
+                };
+                out[2] = match f.output {
+                    Some(s) => (s.block_id, s.count),
+                    None => (block::AIR, 0),
+                };
+            }
+        }
+        if let Some(p) = self.players.get(&pid) {
+            for i in 9..36 {
+                out[3 + (i - 9)] = match p.inventory.slots[i] {
+                    Some(s) => (s.block_id, s.count),
+                    None => (block::AIR, 0),
+                };
+            }
+            for i in 0..9 {
+                out[30 + i] = match p.inventory.slots[i] {
+                    Some(s) => (s.block_id, s.count),
+                    None => (block::AIR, 0),
+                };
+            }
+        }
+        out
+    }
+
+    fn loc_from_slot_189(furnace: bool, slot: i16) -> Option<u8> {
+        if furnace {
+            match slot {
+                0 => Some(42),
+                1 => Some(41),
+                2 => Some(40),
+                3..=29 => Some((9 + (slot - 3)) as u8),
+                30..=38 => Some((slot - 30) as u8),
+                _ => None,
+            }
+        } else {
+            match slot {
+                5 => Some(60),
+                6 => Some(61),
+                7 => Some(62),
+                8 => Some(63),
+                9..=35 => Some(slot as u8),
+                36..=44 => Some((slot - 36) as u8),
+                _ => None,
+            }
+        }
+    }
+
+    fn loc_from_slot_264(furnace: bool, slot: i16) -> Option<u8> {
+        if furnace {
+            match slot {
+                0 => Some(40),
+                1 => Some(41),
+                2 => Some(42),
+                3..=29 => Some((9 + (slot - 3)) as u8),
+                30..=38 => Some((slot - 30) as u8),
+                _ => None,
+            }
+        } else {
+            match slot {
+                5 => Some(63),
+                6 => Some(62),
+                7 => Some(61),
+                8 => Some(60),
+                9..=35 => Some(slot as u8),
+                36..=44 => Some((slot - 36) as u8),
+                _ => None,
+            }
+        }
+    }
+
+    fn furnace_click_ok(&self, pid: u32, loc: u8) -> bool {
+        let Some(p) = self.players.get(&pid) else { return false };
+        if p.gamemode == GameMode::Spectator {
+            return false;
+        }
+        if (40..=42).contains(&loc) {
+            let Some((odim, opos)) = p.open_furnace else { return false };
+            if self.world_for(odim).get_block(opos) != block::FURNACE {
+                return false;
+            }
+            let centre = Vec3::new(opos.x as f32 + 0.5, opos.y as f32 + 0.5, opos.z as f32 + 0.5);
+            if p.body.pos.distance(centre) > 8.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Mouse click on an internal location (50 = cursor). Left-click
+    /// swaps/merges through the validated swap path; right-click
+    /// moves a single item (or half a picked-up stack).
+    fn handle_container_click_loc(&mut self, pid: u32, loc: u8, right_click: bool) {
+        if !right_click {
+            self.handle_swap_slots(pid, 50, loc);
+            return;
+        }
+        if !self.furnace_click_ok(pid, loc) {
+            return;
+        }
+        let cursor = self.get_stack(pid, 50);
+        let slot = self.get_stack(pid, loc);
+        if loc == 42 && cursor.is_some() {
+            return; // never place into the output slot
+        }
+        if (60..=63).contains(&loc) {
+            if let Some(c) = cursor {
+                let expect = (loc - 60) as usize;
+                match crafting::armor_slot(c.block_id) {
+                    Some((s, _)) if s == expect => {}
+                    _ => return,
+                }
+            }
+        }
+        match (cursor, slot) {
+            (None, Some(s)) => {
+                let take = (s.count + 1) / 2;
+                let rest = s.count - take;
+                let _ = self.set_stack(
+                    pid,
+                    loc,
+                    if rest == 0 { None } else { Some(ItemStack { count: rest, ..s }) },
+                );
+                let _ = self.set_stack(pid, 50, Some(ItemStack { count: take, ..s }));
+            }
+            (Some(c), None) => {
+                let _ = self.set_stack(pid, loc, Some(ItemStack { count: 1, ..c }));
+                let _ = self.set_stack(
+                    pid,
+                    50,
+                    if c.count <= 1 { None } else { Some(ItemStack { count: c.count - 1, ..c }) },
+                );
+            }
+            (Some(c), Some(s)) if c.block_id == s.block_id => {
+                if s.count < 64 {
+                    let _ = self.set_stack(pid, loc, Some(ItemStack { count: s.count + 1, ..s }));
+                    let _ = self.set_stack(
+                        pid,
+                        50,
+                        if c.count <= 1 { None } else { Some(ItemStack { count: c.count - 1, ..c }) },
+                    );
+                }
+            }
+            (Some(_), Some(_)) => {
+                self.handle_swap_slots(pid, 50, loc);
+                return;
+            }
+            (None, None) => return,
+        }
+        if (40..=42).contains(&loc) {
+            if let Some(p) = self.players.get(&pid) {
+                if let Some(key) = p.open_furnace {
+                    if let Some(f) = self.furnaces.get_mut(&key) {
+                        f.last_player = pid;
+                    }
+                    self.send_furnace_state(pid, key.0, key.1);
+                }
+            }
+        }
+        self.send_inventory_sync(pid);
+    }
+
+    /// Shift-click: move a stack into the furnace (input if
+    /// smeltable, else fuel slot if it burns) or back to the
+    /// player inventory. Other modes (drag, double-click) are
+    /// resync-only for vanilla clients.
+    fn handle_shift_click_loc(&mut self, pid: u32, loc: u8) {
+        if !self.furnace_click_ok(pid, loc) {
+            return;
+        }
+        let Some(mut remaining) = self.get_stack(pid, loc) else { return };
+        if (60..=63).contains(&loc) {
+            return;
+        }
+        let targets: Vec<u8> = if (40..=42).contains(&loc) {
+            (0..36u8).collect()
+        } else {
+            let mut v = Vec::new();
+            if crafting::smelt_output(remaining.block_id).is_some() {
+                let can_open = self.players.get(&pid).and_then(|p| p.open_furnace).is_some();
+                if can_open {
+                    v.push(40);
+                }
+            }
+            if crafting::fuel_ticks(remaining.block_id) > 0 {
+                let can_open = self.players.get(&pid).and_then(|p| p.open_furnace).is_some();
+                if can_open {
+                    v.push(41);
+                }
+            }
+            v
+        };
+        let mut moved = false;
+        for t in targets {
+            if remaining.count == 0 {
+                break;
+            }
+            match self.get_stack(pid, t) {
+                None => {
+                    let _ = self.set_stack(pid, t, Some(remaining));
+                    remaining = ItemStack { count: 0, ..remaining };
+                    moved = true;
+                }
+                Some(s) if s.block_id == remaining.block_id && s.count < 64 => {
+                    let mv = remaining.count.min(64 - s.count);
+                    let _ = self.set_stack(pid, t, Some(ItemStack { count: s.count + mv, ..s }));
+                    remaining.count -= mv;
+                    moved = true;
+                }
+                _ => {}
+            }
+        }
+        if !moved {
+            return;
+        }
+        let _ = self.set_stack(pid, loc, if remaining.count == 0 { None } else { Some(remaining) });
+        if (40..=42).contains(&loc) || loc <= 35 {
+            if let Some(key) = self.players.get(&pid).and_then(|p| p.open_furnace) {
+                if let Some(f) = self.furnaces.get_mut(&key) {
+                    f.last_player = pid;
+                }
+                self.send_furnace_state(pid, key.0, key.1);
+            }
+        }
+        self.send_inventory_sync(pid);
+    }
+
+    /// Creative-menu slot assignment (validated to creative players
+    /// and real inventory/armor locations only).
+    fn apply_creative_slot(&mut self, pid: u32, loc: u8, stack: Option<ItemStack>) {
+        let creative = self
+            .players
+            .get(&pid)
+            .map(|p| p.gamemode == GameMode::Creative)
+            .unwrap_or(false);
+        if !creative {
+            return;
+        }
+        let valid = loc <= 35 || (60..=63).contains(&loc);
+        if !valid {
+            return;
+        }
+        let stack = stack.and_then(|s| {
+            if s.count == 0 || s.count > 64 {
+                None
+            } else {
+                Some(s)
+            }
+        });
+        if let Some(s) = stack {
+            if (60..=63).contains(&loc) {
+                let expect = (loc - 60) as usize;
+                match crafting::armor_slot(s.block_id) {
+                    Some((slot, _)) if slot == expect => {}
+                    _ => return,
+                }
+            }
+        }
+        let _ = self.set_stack(pid, loc, stack);
+        self.send_inventory_sync(pid);
+        if let Some(key) = self.players.get(&pid).and_then(|p| p.open_furnace) {
+            self.send_furnace_state(pid, key.0, key.1);
+        }
+    }
+
+    fn next_container_state(&mut self, idx: usize) -> i32 {
+        let s = self.conns[idx].vanilla.as_mut().unwrap();
+        s.container_state += 1;
+        s.container_state
+    }
+
+    fn read_slot189(r: &mut vanilla::Reader) -> Option<Option<ItemStack>> {
+        let id = r.i16().ok()?;
+        if id < 0 {
+            return Some(None);
+        }
+        let count = r.u8().ok()?;
+        let _dmg = r.i16().ok()?;
+        let tag = r.u8().ok()?;
+        if tag == 10 {
+            vanilla::skip_nbt_compound(r).ok()?;
+        } else if tag != 0 {
+            return None;
+        }
+        let our = vanilla::from_legacy_id(id as u16)?;
+        Some(Some(ItemStack { block_id: our, count: count.clamp(1, 64) }))
+    }
+
+    fn read_hashed_slot264(r: &mut vanilla::Reader) -> Option<Option<(u16, u8)>> {
+        let has = r.bool_().ok()?;
+        if !has {
+            return Some(None);
+        }
+        let item = r.varint().ok()?;
+        let count = r.varint().ok()?;
+        let n_add = r.varint().ok()?;
+        for _ in 0..n_add.max(0) {
+            let _component = r.varint().ok()?;
+            let _hash = r.i32().ok()?;
+        }
+        let n_rem = r.varint().ok()?;
+        for _ in 0..n_rem.max(0) {
+            let _component = r.varint().ok()?;
+        }
+        let our = vanilla26::from_item_id(item)?;
+        Some(Some((our, (count.clamp(1, 64)) as u8)))
+    }
+
+
     fn translate_vanilla(&mut self, idx: usize, msg: &ServerMessage) -> Vec<Vec<u8>> {
         let Some(session) = &self.conns[idx].vanilla else { return Vec::new() };
         let self_id = session.player_id;
@@ -1185,35 +1589,77 @@ impl Engine {
                 vec![vanilla::update_health_packet(*health, *hunger)]
             }
             ServerMessage::InventorySync { inventory, .. } => {
-                // Window Items (window 0) + held-slot change.
-                let mut p = Vec::new();
-                vanilla::write_varint(&mut p, 0x30);
-                vanilla::write_varint(&mut p, 0);
-                p.extend_from_slice(&36i16.to_be_bytes());
-                for slot in inventory.slots.iter() {
-                    match slot {
-                        Some(s) => {
-                            let legacy = block::def(s.block_id)
-                                .and_then(|d| d.legacy_id)
-                                .or_else(|| match s.block_id {
-                                    block::ITEM_RAW_IRON => Some(15),
-                                    block::ITEM_RAW_GOLD => Some(14),
-                                    _ => None,
-                                });
-                            match legacy {
-                                Some(lid) => {
-                                    p.extend_from_slice(&(lid as i16).to_be_bytes());
-                                    p.push(s.count);
-                                    p.extend_from_slice(&0i16.to_be_bytes());
-                                    p.push(0); // empty NBT compound
-                                }
-                                None => p.extend_from_slice(&(-1i16).to_be_bytes()),
-                            }
-                        }
-                        None => p.extend_from_slice(&(-1i16).to_be_bytes()),
+                // Window Items (window 0, 45 slots) + held-slot change.
+                let slots = self.window0_slots189(self_id);
+                // Fall back to the message inventory if the player
+                // record is somehow absent (defensive; normally set).
+                let slots = if self.players.contains_key(&self_id) {
+                    slots
+                } else {
+                    inventory
+                        .slots
+                        .iter()
+                        .map(|s| s.map(|st| (st.block_id, st.count)))
+                        .collect()
+                };
+                vec![
+                    vanilla::window_items_packet(0, &slots),
+                    vanilla::held_item_change_packet(inventory.selected as u8),
+                ]
+            }
+            ServerMessage::FurnaceState {
+                pos,
+                input,
+                fuel,
+                output,
+                cook_progress,
+                burn_progress,
+            } => {
+                let key = (*pos, *input, *fuel, *output);
+                let (window, first_open) = {
+                    let s = self.conns[idx].vanilla.as_mut().unwrap();
+                    if s.furnace_pos == Some(*pos) && s.furnace_window != 0 {
+                        (s.furnace_window as u8, false)
+                    } else {
+                        let w = s.next_window;
+                        s.next_window = if w >= 100 { 1 } else { w + 1 };
+                        s.furnace_window = w;
+                        s.furnace_pos = Some(*pos);
+                        (w as u8, true)
                     }
+                };
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                if first_open {
+                    out.push(vanilla::open_window_packet(window, "minecraft:furnace", "Furnace", 3));
+                    out.push(vanilla::window_items_packet(window, &self.furnace_slots189(self_id)));
+                } else {
+                    out.push(vanilla::set_slot_packet(window, 0, &Self::stack_tuple(&output)));
+                    out.push(vanilla::set_slot_packet(window, 1, &Self::stack_tuple(&fuel)));
+                    out.push(vanilla::set_slot_packet(window, 2, &Self::stack_tuple(&input)));
                 }
-                vec![p, vanilla::held_item_change_packet(inventory.selected as u8)]
+                let _ = key;
+                out.push(vanilla::window_property_packet(window, 0, (burn_progress * 200.0) as i16));
+                out.push(vanilla::window_property_packet(window, 1, 200));
+                out.push(vanilla::window_property_packet(window, 2, (cook_progress * 200.0) as i16));
+                out.push(vanilla::window_property_packet(window, 3, 200));
+                out
+            }
+            ServerMessage::FurnaceClose { pos } => {
+                let win = {
+                    let s = &mut self.conns[idx].vanilla.as_mut().unwrap();
+                    if s.furnace_pos == Some(*pos) {
+                        let w = s.furnace_window;
+                        s.furnace_pos = None;
+                        s.furnace_window = 0;
+                        Some(w as u8)
+                    } else {
+                        None
+                    }
+                };
+                match win {
+                    Some(w) => vec![vanilla::close_window_packet(w)],
+                    None => Vec::new(),
+                }
             }
             ServerMessage::TimeSync { time } => vec![vanilla::time_update_packet(*time)],
             ServerMessage::EntitySpawn {
@@ -1541,36 +1987,84 @@ impl Engine {
                 vanilla26::set_health_packet(*health, *hunger),
                 vanilla26::set_experience_packet(*xp_level as i32, *xp_progress),
             ],
-            ServerMessage::InventorySync { inventory, armor } => {
+            ServerMessage::InventorySync { inventory, armor: _ } => {
                 // Modern container order (window 0, 46 slots incl.
                 // off-hand): 0 result, 1-4 crafting, 5-8 armor
                 // (boots..helmet), 9-35 main, 36-44 hotbar, 45 off-hand.
-                let conv = |s: &Option<minecraft_common::player::ItemStack>| -> (u16, u8) {
-                    match s {
-                        Some(st) => (st.block_id, st.count),
-                        None => (block::AIR, 0),
-                    }
-                };
-                let mut slots: Vec<(u16, u8)> = vec![(block::AIR, 0); 46];
-                for i in 9..36 {
-                    slots[i] = conv(&inventory.slots[i]);
-                }
-                for i in 0..9 {
-                    slots[36 + i] = conv(&inventory.slots[i]);
-                }
-                slots[5] = conv(&armor[3]); // boots
-                slots[6] = conv(&armor[2]); // leggings
-                slots[7] = conv(&armor[1]); // chestplate
-                slots[8] = conv(&armor[0]); // helmet
-                let state = {
-                    let s = self.conns[idx].vanilla.as_mut().unwrap();
-                    s.container_state += 1;
-                    s.container_state
-                };
+                let slots = self.window0_slots264(self_id);
+                let carried = self
+                    .players
+                    .get(&self_id)
+                    .and_then(|p| p.cursor)
+                    .map(|s| (s.block_id, s.count));
+                let state = self.next_container_state(idx);
                 vec![
-                    vanilla26::container_content_packet(state, &slots, None),
+                    vanilla26::container_content_packet(0, state, &slots, carried),
                     vanilla26::set_held_slot_packet(inventory.selected as u8),
                 ]
+            }
+            ServerMessage::FurnaceState {
+                pos,
+                input,
+                fuel,
+                output,
+                cook_progress,
+                burn_progress,
+            } => {
+                let (window, first_open) = {
+                    let s = self.conns[idx].vanilla.as_mut().unwrap();
+                    if s.furnace_pos == Some(*pos) && s.furnace_window != 0 {
+                        (s.furnace_window, false)
+                    } else {
+                        let w = s.next_window;
+                        s.next_window = if w >= 100 { 1 } else { w + 1 };
+                        s.furnace_window = w;
+                        s.furnace_pos = Some(*pos);
+                        (w, true)
+                    }
+                };
+                let state = self.next_container_state(idx);
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                if first_open {
+                    out.push(vanilla26::open_screen_packet(window, vanilla26::MENU_FURNACE, "Furnace"));
+                    let carried = self
+                        .players
+                        .get(&self_id)
+                        .and_then(|p| p.cursor)
+                        .map(|s| (s.block_id, s.count));
+                    out.push(vanilla26::container_content_packet(
+                        window,
+                        state,
+                        &self.furnace_slots264(self_id),
+                        carried,
+                    ));
+                } else {
+                    out.push(vanilla26::container_set_slot_packet(window, state, 0, Self::stack_tuple(&input)));
+                    out.push(vanilla26::container_set_slot_packet(window, state, 1, Self::stack_tuple(&fuel)));
+                    out.push(vanilla26::container_set_slot_packet(window, state, 2, Self::stack_tuple(&output)));
+                }
+                out.push(vanilla26::container_set_property_packet(window, 0, (burn_progress * 200.0) as i16));
+                out.push(vanilla26::container_set_property_packet(window, 1, 200));
+                out.push(vanilla26::container_set_property_packet(window, 2, (cook_progress * 200.0) as i16));
+                out.push(vanilla26::container_set_property_packet(window, 3, 200));
+                out
+            }
+            ServerMessage::FurnaceClose { pos } => {
+                let win = {
+                    let s = &mut self.conns[idx].vanilla.as_mut().unwrap();
+                    if s.furnace_pos == Some(*pos) {
+                        let w = s.furnace_window;
+                        s.furnace_pos = None;
+                        s.furnace_window = 0;
+                        Some(w)
+                    } else {
+                        None
+                    }
+                };
+                match win {
+                    Some(w) => vec![vanilla26::container_close_packet(w)],
+                    None => Vec::new(),
+                }
             }
             ServerMessage::TimeSync { time } => vec![vanilla26::set_time_packet(*time)],
             ServerMessage::EntitySpawn {
@@ -1689,6 +2183,102 @@ impl Engine {
                 let _ = r.varint(); // close container
                 if let Some(p) = self.players.get_mut(&pid) {
                     p.open_furnace = None;
+                }
+                if let Some(s) = &mut self.conns[idx].vanilla {
+                    s.furnace_pos = None;
+                    s.furnace_window = 0;
+                }
+            }
+            0x12 => {
+                // Click Container: window, state, slot, button,
+                // mode, changed slots + carried (hashed; contents
+                // are advisory only - server state wins).
+                let window = r.varint().unwrap_or(-1);
+                let _state_id = r.varint().unwrap_or(-1);
+                let slot = r.i16().unwrap_or(-999);
+                let button = r.u8().unwrap_or(0);
+                let mode = r.varint().unwrap_or(-1);
+                if let Ok(n) = r.varint() {
+                    for _ in 0..n.max(0) {
+                        let _slot_no = r.i16().unwrap_or(0);
+                        let _claimed = Self::read_hashed_slot264(r);
+                    }
+                }
+                let _carried_claimed = Self::read_hashed_slot264(r);
+                let furnace_active = self
+                    .players
+                    .get(&pid)
+                    .map(|p| p.open_furnace.is_some())
+                    .unwrap_or(false);
+                let session_window = self
+                    .conns[idx]
+                    .vanilla
+                    .as_ref()
+                    .map(|s| s.furnace_window)
+                    .unwrap_or(0);
+                let use_furnace =
+                    furnace_active && session_window != 0 && window == session_window;
+                let valid = if furnace_active { use_furnace } else { window == 0 };
+                if valid && slot >= 0 {
+                    if let Some(loc) = Self::loc_from_slot_264(use_furnace, slot) {
+                        match mode {
+                            0 => self.handle_container_click_loc(pid, loc, button == 1),
+                            1 => self.handle_shift_click_loc(pid, loc),
+                            2 => {
+                                // Number-key swap with a hotbar slot.
+                                if button < 9 && loc != button {
+                                    self.handle_swap_slots(pid, loc, button);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Full authoritative resync of the clicked window.
+                let state = self.next_container_state(idx);
+                let carried = self
+                    .players
+                    .get(&pid)
+                    .and_then(|p| p.cursor)
+                    .map(|s| (s.block_id, s.count));
+                if use_furnace {
+                    let content = vanilla26::container_content_packet(
+                        window,
+                        state,
+                        &self.furnace_slots264(pid),
+                        carried,
+                    );
+                    self.append_packet(idx, &content);
+                } else if valid {
+                    let content = vanilla26::container_content_packet(
+                        0,
+                        state,
+                        &self.window0_slots264(pid),
+                        carried,
+                    );
+                    self.append_packet(idx, &content);
+                }
+            }
+            0x39 => {
+                // Set Creative Mode Slot: slot + slot data.
+                let slot = r.i16().unwrap_or(-1);
+                let mut claimed: Option<ItemStack> = None;
+                if let Ok(count) = r.varint() {
+                    if count > 0 {
+                        if let (Ok(item), Ok(_add), Ok(_rem)) = (r.varint(), r.varint(), r.varint()) {
+                            // Component payloads beyond empty are not
+                            // skipped: only plain stacks are accepted.
+                            if let Some(our) = vanilla26::from_item_id(item) {
+                                claimed = Some(ItemStack {
+                                    block_id: our,
+                                    count: count.clamp(1, 64) as u8,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(loc) = Self::loc_from_slot_264(false, slot) {
+                    self.apply_creative_slot(pid, loc, claimed);
                 }
             }
             0x1a => {
@@ -1815,7 +2405,12 @@ impl Engine {
                             .map(|s| s.block_id)
                             .filter(|bid| *bid < 1000);
                         if let Some(our_id) = sel {
-                            self.handle_place(pid, pos, face as u8, our_id);
+                            // Packet pos is the clicked block; the
+                            // shared placement path takes the
+                            // target cell (clicked + face).
+                            let (dx, dy, dz) = block::FACE_DIRS[(face as usize).min(5)];
+                            let target = pos.offset(dx, dy, dz);
+                            self.handle_place(pid, target, face as u8, our_id);
                         }
                     }
                 }
@@ -2058,7 +2653,12 @@ impl Engine {
                             ) {
                                 self.handle_interact(pid, pos);
                             } else if let Some(our_id) = held.filter(|id| *id < 1000) {
-                                self.handle_place(pid, pos, face, our_id);
+                                // Packet pos is the clicked block; the
+                                // shared placement path takes the
+                                // target cell (clicked + face).
+                                let (dx, dy, dz) = block::FACE_DIRS[(face as usize).min(5)];
+                                let target = pos.offset(dx, dy, dz);
+                                self.handle_place(pid, target, face, our_id);
                             } else if held.is_none() {
                                 // Empty hand on the client: place from the
                                 // server-side selected stack (blocks only).
@@ -2069,7 +2669,9 @@ impl Engine {
                                     .map(|s| s.block_id)
                                     .filter(|id| *id < 1000);
                                 if let Some(our_id) = sel {
-                                    self.handle_place(pid, pos, face, our_id);
+                                    let (dx, dy, dz) = block::FACE_DIRS[(face as usize).min(5)];
+                                    let target = pos.offset(dx, dy, dz);
+                                    self.handle_place(pid, target, face, our_id);
                                 }
                             }
                         }
@@ -2105,6 +2707,69 @@ impl Engine {
                         let _ = r.varint();
                         if let Some(p) = self.players.get_mut(&pid) {
                             p.open_furnace = None;
+                        }
+                        if let Some(s) = &mut self.conns[idx].vanilla {
+                            s.furnace_pos = None;
+                            s.furnace_window = 0;
+                        }
+                    }
+                    0x0e => {
+                        // Click Window: window, slot, right-click,
+                        // action number, mode, clicked item (ignored:
+                        // the server state is authoritative).
+                        let window = r.u8().unwrap_or(255);
+                        let slot = r.i16().unwrap_or(-999);
+                        let right = r.bool_().unwrap_or(false);
+                        let action = r.i16().unwrap_or(0);
+                        let mode = r.u8().unwrap_or(255);
+                        let _claimed = Self::read_slot189(&mut r);
+                        let furnace_active = self
+                            .players
+                            .get(&pid)
+                            .map(|p| p.open_furnace.is_some())
+                            .unwrap_or(false);
+                        let session_window = self
+                            .conns[idx]
+                            .vanilla
+                            .as_ref()
+                            .map(|s| s.furnace_window)
+                            .unwrap_or(0);
+                        let use_furnace =
+                            furnace_active && session_window != 0 && window as i32 == session_window;
+                        let valid = if furnace_active { use_furnace } else { window == 0 };
+                        if valid && slot >= 0 {
+                            if let Some(loc) = Self::loc_from_slot_189(use_furnace, slot) {
+                                match mode {
+                                    0 => self.handle_container_click_loc(pid, loc, right),
+                                    1 => self.handle_shift_click_loc(pid, loc),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let confirm = vanilla::confirm_transaction_packet(window, action, valid);
+                        self.append_packet(idx, &confirm);
+                        if use_furnace {
+                            let items = vanilla::window_items_packet(window, &self.furnace_slots189(pid));
+                            self.append_packet(idx, &items);
+                        } else if valid {
+                            let items = vanilla::window_items_packet(0, &self.window0_slots189(pid));
+                            self.append_packet(idx, &items);
+                        }
+                        let cursor = self.players.get(&pid).and_then(|p| p.cursor);
+                        let carried = vanilla::set_slot_packet(255, 0, &Self::stack_tuple(&cursor));
+                        self.append_packet(idx, &carried);
+                    }
+                    0x0f => {
+                        let _window = r.u8().unwrap_or(0);
+                        let _action = r.i16().unwrap_or(0);
+                        let _accepted = r.bool_().unwrap_or(false);
+                    }
+                    0x10 => {
+                        // Creative Inventory Action: slot + item.
+                        let slot = r.i16().unwrap_or(-1);
+                        let claimed = Self::read_slot189(&mut r).flatten();
+                        if let Some(loc) = Self::loc_from_slot_189(false, slot) {
+                            self.apply_creative_slot(pid, loc, claimed);
                         }
                     }
                     0x13 => {

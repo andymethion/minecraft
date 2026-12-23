@@ -786,12 +786,13 @@ pub fn slot_bytes(block_id: u16, count: u8) -> Vec<u8> {
 /// Set Container Content (18) for window 0 (player inventory).
 /// `container_slots` is already in modern container order (46).
 pub fn container_content_packet(
+    window_id: i32,
     state_id_counter: i32,
     container_slots: &[(u16, u8)],
     carried: Option<(u16, u8)>,
 ) -> Vec<u8> {
     let mut b = Vec::new();
-    write_varint(&mut b, 0); // window id
+    write_varint(&mut b, window_id);
     write_varint(&mut b, state_id_counter);
     write_varint(&mut b, container_slots.len() as i32);
     for (id, count) in container_slots {
@@ -902,6 +903,49 @@ pub fn chunk_data_light_packet(cx: i32, cz: i32, chunk: &Chunk, nether: bool) ->
     }
     packet(0x2e, &b)
 }
+
+
+pub fn open_screen_packet(window_id: i32, menu_type: i32, title: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    write_varint(&mut b, window_id);
+    write_varint(&mut b, menu_type);
+    b.extend_from_slice(&text_component(title));
+    packet(0x3c, &b)
+}
+
+pub fn container_close_packet(window_id: i32) -> Vec<u8> {
+    let mut b = Vec::new();
+    write_varint(&mut b, window_id);
+    packet(0x11, &b)
+}
+
+pub fn container_set_slot_packet(
+    window_id: i32,
+    state_id_counter: i32,
+    slot: i16,
+    stack: Option<(u16, u8)>,
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    write_varint(&mut b, window_id);
+    write_varint(&mut b, state_id_counter);
+    b.extend_from_slice(&slot.to_be_bytes());
+    match stack {
+        Some((id, count)) => b.extend_from_slice(&slot_bytes(id, count)),
+        None => write_varint(&mut b, 0),
+    }
+    packet(0x14, &b)
+}
+
+pub fn container_set_property_packet(window_id: i32, property: i16, value: i16) -> Vec<u8> {
+    let mut b = Vec::new();
+    write_varint(&mut b, window_id);
+    b.extend_from_slice(&property.to_be_bytes());
+    b.extend_from_slice(&value.to_be_bytes());
+    packet(0x13, &b)
+}
+
+/// minecraft:menu registry id for the furnace screen.
+pub const MENU_FURNACE: i32 = 14;
 
 #[cfg(test)]
 mod tests {

@@ -37,9 +37,14 @@ modern state machine (Login -> Configuration with known-packs
 negotiation and synchronized registries -> Play), vanilla global
 block-state/item/entity palettes, paletted chunk sections with
 light data, container-content inventory sync, and
-Synchronize Player Position teleports. Known limits: the
-furnace GUI and container mouse clicks are not translated for
-vanilla clients yet, and oriented block states use the vanilla
+Synchronize Player Position teleports. Both adapters translate
+the furnace GUI (Open Window/Screen, Window Items / Container
+Content and Slot, Window Property) and container clicks
+(left/right/shift/number-key) onto the shared internal slot
+model, so vanilla clients can smelt server-authoritatively;
+creative-menu slot packets are honored for creative players
+only. Known limits: crafting-grid slots, drag and double-click
+are resync-only, and oriented block states use the vanilla
 default-state palette entry.
 
 ## Layout
@@ -141,9 +146,10 @@ damage, health/hunger, LAN + internet multiplayer with UDP
 discovery, skin/resource-pack compatibility, and the vanilla
 menu/HUD flow.
 
-Planned next: vanilla-client container/furnace GUIs, projectiles,
-full model JSON interpretation for packs, End dimension,
-Microsoft account authentication for online mode, greedy meshing.
+Planned next: chest/container windows and crafting-grid clicks
+for vanilla clients, projectiles, full model JSON
+interpretation for packs, End dimension, Microsoft account
+authentication for online mode, greedy meshing.
 
 ## Tests
 
