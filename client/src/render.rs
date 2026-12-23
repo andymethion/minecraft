@@ -400,8 +400,8 @@ pub fn build_held_block(
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     let def = block::def(block_id);
-    let size = 0.34f32;
-    let centre = eye + right * 0.52 + up * -0.42 + forward * 0.75;
+    let size = 0.14f32;
+    let centre = eye + right * 0.46 + up * -0.36 + forward * 0.78;
     let (s, c) = swing.sin_cos();
     let transform = move |p: [f32; 3]| -> [f32; 3] {
         // p is in unit-cube space (0..1): recentre, swing-rotate

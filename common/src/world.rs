@@ -162,6 +162,8 @@ impl Chunk {
 pub struct World {
     pub seed: i64,
     pub version: TargetVersion,
+    pub gamemode: crate::player::GameMode,
+    pub hardcore: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
     /// Player edits over generated terrain (persisted).
     pub diffs: HashMap<BlockPos, u16>,
@@ -172,6 +174,8 @@ impl World {
         World {
             seed,
             version,
+            gamemode: crate::player::GameMode::Survival,
+            hardcore: false,
             chunks: HashMap::new(),
             diffs: HashMap::new(),
         }
@@ -258,9 +262,11 @@ impl World {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MCRW1");
+        buf.extend_from_slice(b"MCRW2");
         buf.extend_from_slice(&self.seed.to_le_bytes());
         buf.push(self.version.id_byte());
+        buf.push(self.gamemode.id());
+        buf.push(self.hardcore as u8);
         buf.extend_from_slice(&(self.diffs.len() as u32).to_le_bytes());
         let mut entries: Vec<_> = self.diffs.iter().collect();
         entries.sort_by_key(|(p, _)| (p.x, p.y, p.z));
@@ -284,14 +290,31 @@ impl World {
         };
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        if buf.len() < 18 || &buf[0..5] != b"MCRW1" {
+        let v2 = buf.len() >= 5 && &buf[0..5] == b"MCRW2";
+        if buf.len() < 18 || !v2 && &buf[0..5] != b"MCRW1" {
             return Err("bad world file magic".into());
         }
         let seed = i64::from_le_bytes(buf[5..13].try_into().unwrap());
         let version = TargetVersion::from_byte(buf[13]).ok_or("bad world version")?;
-        let n = u32::from_le_bytes(buf[14..18].try_into().unwrap()) as usize;
+        let (gamemode, hardcore, n, mut off) = if v2 {
+            if buf.len() < 20 {
+                return Err("world file truncated".into());
+            }
+            (
+                crate::player::GameMode::from_id(buf[14]).unwrap_or(crate::player::GameMode::Survival),
+                buf[15] != 0,
+                u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize,
+                20,
+            )
+        } else {
+            (
+                crate::player::GameMode::Survival,
+                false,
+                u32::from_le_bytes(buf[14..18].try_into().unwrap()) as usize,
+                18,
+            )
+        };
         let mut diffs = HashMap::new();
-        let mut off = 18;
         for _ in 0..n {
             if off + 14 > buf.len() {
                 return Err("world file truncated".into());
@@ -304,6 +327,8 @@ impl World {
             diffs.insert(BlockPos::new(x, y, z), id);
         }
         let mut w = World::new(seed, version);
+        w.gamemode = gamemode;
+        w.hardcore = hardcore;
         w.diffs = diffs;
         Ok(Some(w))
     }

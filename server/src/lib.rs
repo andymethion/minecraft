@@ -110,7 +110,7 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
 }
 
 pub fn serve_with_ready(
-    config: ServerConfig,
+    mut config: ServerConfig,
     ready: Option<Sender<SocketAddr>>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&config.bind)
@@ -126,6 +126,8 @@ pub fn serve_with_ready(
     let mut world = match World::load(&world_file)? {
         Some(w) => {
             println!("[server] loaded world seed={} ({} edits)", w.seed, w.diffs.len());
+            config.gamemode = w.gamemode;
+            config.hardcore = w.hardcore;
             w
         }
         None => {
@@ -136,7 +138,10 @@ pub fn serve_with_ready(
                     .unwrap_or(42);
                 n
             });
-            World::new(seed, config.version)
+            let mut w = World::new(seed, config.version);
+            w.gamemode = config.gamemode;
+            w.hardcore = config.hardcore;
+            w
         }
     };
     world.ensure_chunk(0, 0);

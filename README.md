@@ -1,125 +1,144 @@
 # Minecraft — Rust Edition (v1)
 
-Réimplémentation complète de Minecraft en Rust, pensée pour corriger
-les faiblesses de Java Edition : performance (moteur voxel en Rust,
-meshing avec suppression de faces cachées, chunks compressés en RLE)
-et multijoueur (serveur **autoritaire** à 20 TPS : le client envoie
-des *intentions*, le serveur simule la physique, valide la portée,
-les lignes de vue et le temps de minage — fly/speed/instabreak/
-duplication d'items deviennent impossibles côté client).
+A clean-room reimplementation of Minecraft Java Edition in Rust.
+The UI/UX follows stock vanilla Minecraft (title screen with
+panorama, Select World / Create New World, Play Multiplayer,
+Options, HUD, inventory, pause and death screens). The only
+intentional differences are the ones that fix Java Edition's
+existing defects:
 
-**Éditions cibles : 1.8.9** (protocole 47, pack format 1) et
-**26.4 « Deep Freeze »** (protocole 778, data version 5136,
-pack format 104) — constantes et différences de gameplay (cooldown
-d'attaque moderne, registres gatés par édition, layouts de packs
-légacy/moderne) intégrées dès la v1 dans `common/src/version.rs`.
-Le protocole réseau entre *notre* client et *notre* serveur est un
-protocole binaire custom (`common/src/protocol.rs`) ; l'adaptateur
-wire-protocol vanilla est prévu par-dessus ces constantes.
+* **Performance** — native Rust engine (wgpu), face-culled chunk
+  meshing with per-vertex ambient occlusion, palette/RLE chunk
+  compression, a world file that stores only player edits (KB, not
+  hundreds of MB), vsync-capped rendering, and a server whose hot
+  loop avoids per-player allocation storms.
+* **Multiplayer integrity** — one authoritative server simulation:
+  clients send movement *intent* and interaction *requests*; the
+  server re-simulates physics with the shared code and validates
+  reach, line of sight, mining time and item possession. Fly,
+  speed, instabreak and duplication cheats are rejected by
+  construction, and repeat offenders are kicked.
 
-## Arborescence
+Target editions: **1.8.9** (protocol 47, resource-pack format 1)
+and **26.4 "Deep Freeze"** (protocol 778, data version 5136,
+resource-pack format 104). Edition constants and the gameplay
+differences that follow from them (modern attack cooldown, gated
+registries, legacy vs modern pack layouts, 26.4 ice-cave content)
+live in `common/src/version.rs`. Networking between our client and
+our server uses a custom binary protocol (`common/src/protocol.rs`);
+a vanilla wire-protocol adapter is layered on these constants later.
+
+## Layout
 
 ```
-common/   moteur partagé : versions, blocs, monde procédural déterministe,
-          physique voxel, protocole, anti-triche, skins, atlas 32px,
-          lecteur de resource-packs, persistance (diffs uniquement)
-client/   client wgpu + egui : prédiction de mouvement, rendu de chunks,
-          modèles de joueurs texturés par leurs skins, HUD/menus
-server/   serveur dédié headless (et embarqué dans le client en solo) :
-          tick 20 TPS, validation autoritaire, chat/commandes,
-          inventaires autoritaires, sauvegarde, annonce LAN UDP
+common/   shared engine: editions, block registry, deterministic terrain,
+          voxel physics, protocol, anti-cheat helpers, skins, the
+          embedded Faithful 32x default textures, resource-pack loading,
+          diff-only world persistence (gamemode/hardcore persist too)
+client/   wgpu client + egui: vanilla-style screens & HUD, fixed-step
+          movement prediction identical to the server's, chunk meshing,
+          skin-textured player models, internal framebuffer screenshots
+          for visual verification (MC_SCREENSHOT=path.png)
+server/   headless authoritative server (also embedded in the client
+          for singleplayer): 20 TPS tick, validated interactions,
+          server-owned inventories, chat/commands, autosave, LAN
+          announcement over UDP
 ```
 
-Le solo **est** un multijoueur local : le client lance le serveur
-embarqué sur un port loopback et s'y connecte — un seul chemin de
-code pour les deux modes.
+Singleplayer *is* local multiplayer: the client runs the server
+crate on a loopback port and connects to it, so both modes share
+one code path and one anti-cheat surface.
 
-## Lancer
+## Run
 
 ```sh
-# Solo (serveur embarqué)
+# Singleplayer (embedded server) — or just launch and use the menus
 cargo run -p minecraft-client -- --solo --mode creative --seed 42
 
-# Ou via le menu : cargo run -p minecraft-client
-
-# Serveur dédié
+# Dedicated server, then connect from another terminal/machine
 cargo run -p minecraft-server -- --port 25565 --seed 42 --mode survival
-# puis dans un autre terminal :
 cargo run -p minecraft-client -- --connect 127.0.0.1:25565 --username Andy
 
-# Options client : --version 1.8.9|26.4  --hardcore  --skin peau.png
-#                  --pack monpack.zip   --render-distance 6
-# Options serveur : --hardcore --world ./world --view-distance 5
-#                   --max-players 20 --motd "..." --no-lan
+# Screenshot (visual verification): MC_SCREENSHOT=/tmp/shot.png \
+#   MC_SCREENSHOT_FRAMES=180 MC_SCREENSHOT_SCREEN=title ./target/debug/minecraft-client
 ```
 
-Contrôles : WASD + souris, espace sauter (double-espace = voler en
-créatif), maj = sneak/descendre, Ctrl = sprint, molette + 1-9 =
-hotbar, clic gauche = miner, clic droit = poser, **E** = inventaire
-(palette créative), **T** = chat, **Échap** = menu/paramètres,
-**F3** = debug. Commandes chat : `/spawn`, et pour les opérateurs
-`/gamemode <mode>`, `/tp x y z`.
+Client options: `--connect host:port`, `--solo`, `--username NAME`,
+`--seed N`, `--version 1.8.9|26.4`, `--mode survival|creative|adventure|spectator`,
+`--hardcore`, `--skin skin.png`, `--pack pack.zip`, `--render-distance N`.
 
-## Modes de jeu
+Server options: `--port`, `--seed`, `--version`, `--mode`, `--hardcore`,
+`--world DIR`, `--view-distance N`, `--max-players N`, `--motd TEXT`, `--no-lan`.
 
-Survie (santé, faim, dégâts de chute, minage temporisé), Créatif
-(vol, blocs instantanés, inventaire infini), Aventure (pas de
-cassage), Spectateur (vol sans collision, aucune interaction).
-**Hardcore** n'est pas un mode mais un drapeau sur la survie :
-mort définitive → spectateur permanent.
+Controls: WASD + mouse, Space jump (double-tap to fly in Creative),
+Shift sneak/fly down, Ctrl (or double-tap W) sprint, wheel/1-9 hotbar,
+left click mine, right click place, **E** inventory, **T** chat,
+**Esc** game menu, **F3** debug overlay. Chat commands: `/spawn`,
+and for operators `/gamemode <mode>`, `/tp x y z`.
 
-## Skins & resource-packs
+## Game modes
 
-* **Skins** : PNG 64×64 (moderne) ou 64×32 (classique) acceptés,
-  y compris les skins HD redimensionnés. `--skin fichier.png` ou
-  champ du menu ; le PNG est relayé par le serveur aux autres
-  joueurs (cosmétique uniquement, jamais une preuve d'identité en
-  mode offline).
-* **Resource-packs** : `.zip` ou dossier avec `pack.mcmeta`, layouts
-  1.8.9 (`textures/blocks/`) **et** moderne (`textures/block/`)
-  reconnus. Déposez par exemple un pack **Faithful 32×** dans
-  `./resourcepacks/` : il est détecté au démarrage et remplace
-  l'atlas par défaut. **Par défaut, le pack embarqué est un
-  sous-ensemble Faithful 32×** (textures officielles du pack
-  Faithful-32x-Java, liste exacte dans `common/src/faithful.rs`) ;
-  les tuiles absentes de ce pack retombent sur des textures
-  générées en code.
-  Packs de mods/modpacks : hors scope v1.
+Survival (health, hunger, fall damage, timed mining), Creative
+(flight, instant break, infinite blocks), Adventure (no breaking),
+Spectator (noclip flight, no interaction). **Hardcore** is a flag on
+survival, not a mode: first death is permanent spectator.
 
-## Performance & anti-triche (v1)
+## Skins & resource packs
 
-* Physique partagée bit-à-bit client/serveur : prédiction locale,
-  corrections serveur bornées (tolérance 2,5 blocs, kick après
-  violations répétées).
-* Minage validé (portée + ligne de vue + temps écoulé mesuré
-  serveur), pose validée (support, portée, ligne de vue, item
-  réellement détenu en survie), inventaires possédés par le serveur,
-  rate-limits chat/actions, entrées analogiques clampées [-1, 1].
-* Monde régénéré depuis la seed ; seules les modifications des
-  joueurs sont persistées (`world.dat`) — quelques Ko là où Java
-  écrit des centaines de Mo.
+* **Skins**: PNG files in the classic 64x32 layout or the modern
+  64x64 layout (HD skins are downscaled). Pass `--skin face.png` or
+  set it in Options. The client sends the PNG in its hello packet
+  and the server relays it to everyone else; skins are cosmetic
+  data only, never proof of identity in offline mode.
+* **Resource packs**: `.zip` files or folders with `pack.mcmeta`,
+  legacy 1.8.9 (`textures/blocks/`) and modern (`textures/block/`)
+  layouts. Drop a pack (e.g. Faithful 32x) into `./resourcepacks/`
+  and it overrides the default per tile.
+* **Default pack**: the embedded subset of the official
+  **Faithful 32x** pack covering this engine's block registry
+  (see `common/src/faithful.rs`). Grass and leaves are composited
+  and tinted in-engine the way the game does (Faithful ships them
+  grayscale). Tiles absent from Faithful (26.4 additions) fall
+  back to procedurally generated textures.
 
-## État v1 et feuille de route
+Default textures: **Faithful 32x** by the Faithful Resource Pack
+team — https://faithfulpack.net (Faithful License v4; copy in
+`resourcepacks/default-faithful32/LICENSE.txt`).
 
-V1 jouable : terrain procédural (biomes tempéré/chaud/gelé + grottes,
-arbres, minerais — dont les blocs Deep Freeze en édition 26.4),
-cycles jour/nuit, natation, chute, vie/faim, multijoueur LAN/Internet
-avec découverte UDP, skins et packs décrits ci-dessus.
+## Anti-cheat & performance notes (v1)
 
-Prévu ensuite : adaptateur protocole vanilla 1.8.9/26.4, créatures
-et IA, craft/fournaise, redstone, entités/projectiles, modèles
-non-cubiques complets (JSON de modèles des packs), sons, Nether/End,
-authentification comptes Microsoft en mode online, meshing glouton.
+* Physics is shared bit-for-bit between client prediction and
+  server simulation. Clients report a claimed position; mismatches
+  beyond tolerance (2.5 blocks) draw an authoritative correction
+  and count as violations (kick after repeated offenses).
+* Mining is timed server-side; placing checks support block,
+  reach, line of sight and actual item possession in survival.
+  Chat and block actions are rate-limited; analog inputs are
+  clamped to [-1, 1] so tampered clients cannot exceed legal speeds.
+* Terrain regenerates deterministically from the seed; saved
+  worlds store only player edits plus seed/mode/hardcore.
+
+## Status & roadmap
+
+V1 is playable: deterministic terrain (temperate/hot/frozen
+biomes, caves, trees, ores — including 26.4 Deep Freeze ice-cave
+blocks in the modern edition), day/night cycle, swimming, fall
+damage, health/hunger, LAN + internet multiplayer with UDP
+discovery, skin/resource-pack compatibility, and the vanilla
+menu/HUD flow.
+
+Planned next: vanilla wire-protocol adapters (1.8.9 / 26.4),
+mobs and AI, crafting/furnace, redstone, projectiles, full model
+JSON interpretation for packs, sounds, Nether/End, Microsoft
+account authentication for online mode, greedy meshing.
 
 ## Tests
 
 ```sh
-cargo test            # commun + handshake serveur réel (TCP loopback)
+cargo test   # engine unit tests + a real TCP handshake/chunk/second-player integration test
 ```
 
-Textures par défaut : **Faithful 32×** par l'équipe Faithful Resource
-Pack — https://faithfulpack.net (licence Faithful v4, copie dans
-`resourcepacks/default-faithful32/LICENSE.txt`)
-
-Note juridique : projet de réimplémentation indépendant, sans assets
-Mojang. « Minecraft » est une marque de Mojang AB/Microsoft.
+Legal note: independent clean-room reimplementation; no Mojang
+assets are bundled (the default Faithful subset is included under
+the Faithful License above). "Minecraft" is a trademark of Mojang AB/Microsoft.
+Not affiliated with Mojang or Microsoft.
