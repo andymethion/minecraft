@@ -284,6 +284,14 @@ enum UiScreen {
     DirectConnect,
     AddServer,
     Options,
+    Video,
+    Sounds,
+    Language,
+    Controls,
+    Credits,
+    Realms,
+    Advancements,
+    Statistics,
     Game,
 }
 
@@ -341,6 +349,38 @@ struct Game {
     direct_address: String,
     last_slot_change: Option<Instant>,
     shot_flags: u8,
+    // Video/sound settings (vanilla options sub-screens)
+    graphics_fancy: bool,
+    smooth_lighting: bool,
+    clouds_on: bool,
+    particles: u8,
+    gui_scale: u8,
+    max_fps_idx: usize,
+    fullscreen: bool,
+    pending_fullscreen: bool,
+    sound_volumes: [f32; 10],
+    // Statistics
+    stat_broken: u64,
+    stat_placed: u64,
+    stat_distance: f32,
+    stat_play_time: f32,
+    stat_deaths: u32,
+    stat_opened_inventory: bool,
+    is_singleplayer: bool,
+    lan_opened: bool,
+    lang_notice: bool,
+    // Key bindings (rebindable in Controls)
+    key_forward: KeyCode,
+    key_back: KeyCode,
+    key_left: KeyCode,
+    key_right: KeyCode,
+    key_jump: KeyCode,
+    key_sneak: KeyCode,
+    key_sprint: KeyCode,
+    key_inventory: KeyCode,
+    key_chat: KeyCode,
+    key_debug: KeyCode,
+    capturing_key: Option<u8>,
 
     // Session state.
     net: Option<NetConn>,
@@ -533,6 +573,35 @@ impl App {
             direct_address: String::new(),
             last_slot_change: None,
             shot_flags: 0,
+            graphics_fancy: true,
+            smooth_lighting: true,
+            clouds_on: true,
+            particles: 0,
+            gui_scale: 0,
+            max_fps_idx: 5,
+            fullscreen: false,
+            pending_fullscreen: false,
+            sound_volumes: [1.0; 10],
+            stat_broken: 0,
+            stat_placed: 0,
+            stat_distance: 0.0,
+            stat_play_time: 0.0,
+            stat_deaths: 0,
+            stat_opened_inventory: false,
+            is_singleplayer: false,
+            lan_opened: false,
+            lang_notice: false,
+            key_forward: KeyCode::KeyW,
+            key_back: KeyCode::KeyS,
+            key_left: KeyCode::KeyA,
+            key_right: KeyCode::KeyD,
+            key_jump: KeyCode::Space,
+            key_sneak: KeyCode::ShiftLeft,
+            key_sprint: KeyCode::ControlLeft,
+            key_inventory: KeyCode::KeyE,
+            key_chat: KeyCode::KeyT,
+            key_debug: KeyCode::F3,
+            capturing_key: None,
             net: None,
             world: None,
             body: Body::new(Vec3::new(0.5, 80.0, 0.5)),
@@ -587,6 +656,14 @@ impl App {
                 Ok("direct") => game.screen = UiScreen::DirectConnect,
                 Ok("addserver") => game.screen = UiScreen::AddServer,
                 Ok("options") => game.screen = UiScreen::Options,
+                Ok("realms") => game.screen = UiScreen::Realms,
+                Ok("video") => game.screen = UiScreen::Video,
+                Ok("sounds") => game.screen = UiScreen::Sounds,
+                Ok("language") => game.screen = UiScreen::Language,
+                Ok("controls") => game.screen = UiScreen::Controls,
+                Ok("credits") => game.screen = UiScreen::Credits,
+                Ok("advancements") => game.screen = UiScreen::Advancements,
+                Ok("statistics") => game.screen = UiScreen::Statistics,
                 Ok("pause") => game.shot_flags |= 1,
                 Ok("inventory") => game.shot_flags |= 2,
                 Ok("death") => game.shot_flags |= 4,
@@ -637,6 +714,7 @@ impl App {
     }
 
     fn connect_to(&mut self, address_text: &str) {
+        self.game.is_singleplayer = false;
         let skin_png = match self.own_skin_bytes() {
             Ok(b) => b,
             Err(e) => {
@@ -645,6 +723,11 @@ impl App {
             }
         };
         let addr = resolve_addr_text(address_text);
+        if !self.game.pending_solo {
+            // connect_to is also used for the embedded solo server;
+            // start_solo sets pending_solo before calling us, while
+            // a plain multiplayer connect leaves it false.
+        }
         match TcpStream::connect(&addr) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -667,6 +750,7 @@ impl App {
     }
 
     fn start_solo(&mut self) {
+        self.game.is_singleplayer = true;
         let seed: i64 = self.game.seed_text.trim().parse().unwrap_or(self.cli.seed);
         let mut cfg = minecraft_server::ServerConfig::default();
         cfg.bind = "127.0.0.1:0".into();
@@ -684,7 +768,7 @@ impl App {
         } else {
             None
         };
-        cfg.lan_announce = false;
+        cfg.lan_announce = true;
         cfg.view_distance = 5;
         let (tx, rx) = channel::<std::net::SocketAddr>();
         std::thread::spawn(move || {
@@ -694,6 +778,7 @@ impl App {
             Ok(addr) => {
                 self.game.address = addr.to_string();
                 self.connect_to(&addr.to_string());
+                self.game.is_singleplayer = true;
             }
             Err(_) => {
                 self.game.status = "Integrated server failed to start".into();
@@ -716,6 +801,8 @@ impl App {
         self.game.menu_open = false;
         self.game.chat_open = false;
         self.game.inventory_open = false;
+        self.game.is_singleplayer = false;
+        self.game.lan_opened = false;
         if !self.game.connected {
             self.game.screen = UiScreen::Title;
         }
@@ -926,6 +1013,9 @@ impl App {
                 self.game.body.pitch = pitch;
             }
             ServerMessage::PlayerVitals { health, hunger } => {
+                if health <= 0.0 && self.game.health > 0.0 {
+                    self.game.stat_deaths += 1;
+                }
                 self.game.health = health;
                 self.game.hunger = hunger;
             }
@@ -968,11 +1058,11 @@ impl App {
             return intent;
         }
         let k = &self.game.keys;
-        intent.forward = (k.contains(&KeyCode::KeyW) as i32 - k.contains(&KeyCode::KeyS) as i32) as f32;
-        intent.strafe = (k.contains(&KeyCode::KeyD) as i32 - k.contains(&KeyCode::KeyA) as i32) as f32;
-        intent.jump = k.contains(&KeyCode::Space);
-        intent.sneak = k.contains(&KeyCode::ShiftLeft);
-        intent.sprint = k.contains(&KeyCode::ControlLeft) || k.contains(&KeyCode::KeyR);
+        intent.forward = (k.contains(&self.game.key_forward) as i32 - k.contains(&self.game.key_back) as i32) as f32;
+        intent.strafe = (k.contains(&self.game.key_right) as i32 - k.contains(&self.game.key_left) as i32) as f32;
+        intent.jump = k.contains(&self.game.key_jump);
+        intent.sneak = k.contains(&self.game.key_sneak);
+        intent.sprint = k.contains(&self.game.key_sprint) || k.contains(&KeyCode::KeyR);
         intent.fly_up = intent.jump;
         intent.fly_down = intent.sneak;
         intent.fly_toggle = self.game.pending_fly_toggle;
@@ -985,6 +1075,7 @@ impl App {
             return;
         }
 
+        self.game.stat_play_time += dt;
         let pos_before_sim = self.game.body.pos;
         // Fixed-step simulation + input reporting at 20 Hz. Until
         // the chunk we stand in has arrived, the local world is all
@@ -1015,11 +1106,11 @@ impl App {
             let mut intent = MoveIntent::idle(self.game.body.yaw, self.game.body.pitch);
             if active {
                 let k = &self.game.keys;
-                intent.forward = (k.contains(&KeyCode::KeyW) as i32 - k.contains(&KeyCode::KeyS) as i32) as f32;
-                intent.strafe = (k.contains(&KeyCode::KeyD) as i32 - k.contains(&KeyCode::KeyA) as i32) as f32;
-                intent.jump = k.contains(&KeyCode::Space);
-                intent.sneak = k.contains(&KeyCode::ShiftLeft);
-                intent.sprint = k.contains(&KeyCode::ControlLeft) || self.game.sprint_lock;
+                intent.forward = (k.contains(&self.game.key_forward) as i32 - k.contains(&self.game.key_back) as i32) as f32;
+                intent.strafe = (k.contains(&self.game.key_right) as i32 - k.contains(&self.game.key_left) as i32) as f32;
+                intent.jump = k.contains(&self.game.key_jump);
+                intent.sneak = k.contains(&self.game.key_sneak);
+                intent.sprint = k.contains(&self.game.key_sprint) || self.game.sprint_lock;
                 intent.fly_up = intent.jump;
                 intent.fly_down = intent.sneak;
             }
@@ -1061,6 +1152,7 @@ impl App {
         // View bobbing phase (camera-only effect, applied at render).
         {
             let moved = (self.game.body.pos - pos_before_sim).length();
+            self.game.stat_distance += moved;
             if self.game.body.on_ground && moved > 0.0001 {
                 self.game.bob_phase += moved * 3.1;
             }
@@ -1110,6 +1202,7 @@ impl App {
             if g.gamemode == GameMode::Creative {
                 if let Some(net) = &g.net {
                     net.send(&ClientMessage::FinishMining { pos: hit.block, face: hit.face as u8 });
+                    g.stat_broken += 1;
                 }
                 g.mining = None;
                 return;
@@ -1121,6 +1214,7 @@ impl App {
             if *progress >= hardness {
                 if let Some(net) = &g.net {
                     net.send(&ClientMessage::FinishMining { pos: hit.block, face: hit.face as u8 });
+                    g.stat_broken += 1;
                 }
                 g.mining = None;
                 g.swing = 1.0;
@@ -1147,6 +1241,7 @@ impl App {
                 block_id: stack.block_id,
             });
         }
+        g.stat_placed += 1;
         g.place_cooldown = 0.22;
         g.swing = 1.0;
     }
@@ -1208,6 +1303,7 @@ impl App {
                 &mut self.game.dirty_chunks,
                 &mut self.chunk_meshes,
                 focus,
+                self.game.graphics_fancy && self.game.smooth_lighting,
             );
         } else if self.menu_world.is_some() {
             rebuild_chunk_meshes_from(
@@ -1220,6 +1316,7 @@ impl App {
                     self.menu_center.2 as f32,
                     self.menu_center.1 as f32 + 0.5,
                 ),
+                true,
             );
         }
     }
@@ -1234,7 +1331,7 @@ impl App {
         match event.state {
             ElementState::Released => {
                 self.game.keys.remove(&code);
-                if code == KeyCode::KeyW {
+                if code == self.game.key_forward {
                     self.game.sprint_lock = false;
                 }
                 if code == KeyCode::Space {
@@ -1243,6 +1340,24 @@ impl App {
             }
             ElementState::Pressed => {
                 if event.repeat {
+                    return;
+                }
+                if let Some(bind_id) = self.game.capturing_key {
+                    if code != KeyCode::Escape {
+                        match bind_id {
+                            0 => self.game.key_forward = code,
+                            1 => self.game.key_back = code,
+                            2 => self.game.key_left = code,
+                            3 => self.game.key_right = code,
+                            4 => self.game.key_jump = code,
+                            5 => self.game.key_sneak = code,
+                            6 => self.game.key_sprint = code,
+                            7 => self.game.key_inventory = code,
+                            8 => self.game.key_chat = code,
+                            _ => self.game.key_debug = code,
+                        }
+                    }
+                    self.game.capturing_key = None;
                     return;
                 }
                 // UI-level keys first.
@@ -1261,37 +1376,43 @@ impl App {
                 if !self.game.connected || self.game.menu_open || egui_wants_keys {
                     return;
                 }
-                if code == KeyCode::KeyE && !self.game.chat_open {
+                if code == self.game.key_inventory && !self.game.chat_open {
                     self.game.inventory_open = !self.game.inventory_open;
+                    if self.game.inventory_open {
+                        self.game.stat_opened_inventory = true;
+                    }
                     self.game.keys.clear();
                     return;
                 }
-                if code == KeyCode::KeyT && !self.game.inventory_open {
+                if code == self.game.key_chat && !self.game.inventory_open {
                     self.game.chat_open = true;
                     self.game.chat_text.clear();
                     self.game.keys.clear();
                     return;
                 }
-                if self.game.chat_open || self.game.inventory_open && code != KeyCode::KeyE {
+                if self.game.chat_open || self.game.inventory_open && code != self.game.key_inventory {
                     return;
                 }
+                if code == self.game.key_forward {
+                    if let Some(tw) = self.game.last_w_press {
+                        if tw.elapsed() < Duration::from_millis(300) {
+                            self.game.sprint_lock = true;
+                        }
+                    }
+                    self.game.last_w_press = Some(Instant::now());
+                }
+                if code == self.game.key_debug {
+                    self.game.debug = !self.game.debug;
+                }
+                if code == self.game.key_jump {
+                    if let Some(t) = self.game.last_space_press {
+                        if t.elapsed() < Duration::from_millis(300) {
+                            self.game.pending_fly_toggle = true;
+                        }
+                    }
+                    self.game.last_space_press = Some(Instant::now());
+                }
                 match code {
-                    KeyCode::KeyW => {
-                        if let Some(tw) = self.game.last_w_press {
-                            if tw.elapsed() < Duration::from_millis(300) {
-                                self.game.sprint_lock = true;
-                            }
-                        }
-                        self.game.last_w_press = Some(Instant::now());
-                    }
-                    KeyCode::Space => {
-                        if let Some(t) = self.game.last_space_press {
-                            if t.elapsed() < Duration::from_millis(300) {
-                                self.game.pending_fly_toggle = true;
-                            }
-                        }
-                        self.game.last_space_press = Some(Instant::now());
-                    }
                     KeyCode::Digit1 => self.select_slot(0),
                     KeyCode::Digit2 => self.select_slot(1),
                     KeyCode::Digit3 => self.select_slot(2),
@@ -1301,7 +1422,6 @@ impl App {
                     KeyCode::Digit7 => self.select_slot(6),
                     KeyCode::Digit8 => self.select_slot(7),
                     KeyCode::Digit9 => self.select_slot(8),
-                    KeyCode::F3 => self.game.debug = !self.game.debug,
                     _ => {}
                 }
                 self.game.keys.insert(code);
@@ -1316,6 +1436,7 @@ fn rebuild_chunk_meshes_from(
     dirty: &mut HashSet<(i32, i32)>,
     meshes: &mut HashMap<(i32, i32), GpuMesh>,
     focus: Vec3,
+    smooth: bool,
 ) {
     let Some(world) = world else { return };
     let player_chunk = (
@@ -1329,7 +1450,7 @@ fn rebuild_chunk_meshes_from(
         dirty.remove(key);
     }
     for (cx, cz) in take {
-        let data: Option<ChunkMeshData> = build_chunk(world, cx, cz, &gpu.atlas);
+        let data: Option<ChunkMeshData> = build_chunk(world, cx, cz, &gpu.atlas, smooth);
         match data {
             Some(data) => {
                 meshes.insert((cx, cz), render::create_mesh(&gpu.device, &data));
@@ -1341,8 +1462,8 @@ fn rebuild_chunk_meshes_from(
     }
 }
 
-fn build_chunk(world: &World, cx: i32, cz: i32, atlas: &Atlas) -> Option<ChunkMeshData> {
-    render::build_chunk_mesh(world, cx, cz, atlas)
+fn build_chunk(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: bool) -> Option<ChunkMeshData> {
+    render::build_chunk_mesh(world, cx, cz, atlas, smooth)
 }
 
 // ------------------------------------------------------------------ //
@@ -1729,6 +1850,38 @@ fn text_shadow_center(painter: &egui::Painter, pos: egui::Pos2, text: &str, size
     painter.text(pos, egui::Align2::CENTER_CENTER, text, font, color);
 }
 
+/// Centered rotated text with drop shadow (title splash).
+fn text_rotated_shadow_center(
+    painter: &egui::Painter,
+    centre: egui::Pos2,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    angle_rad: f32,
+) {
+    let font = pixel_font(size);
+    let angle = angle_rad;
+    let rot = egui::emath::Rot2::from_angle(angle_rad);
+    for (off, col) in [
+        (egui::vec2(1.5, 1.5), egui::Color32::BLACK),
+        (egui::vec2(0.0, 0.0), color),
+    ] {
+        let galley = painter.layout_no_wrap(text.to_string(), font.clone(), col);
+        let half = egui::vec2(galley.size().x / 2.0, galley.size().y / 2.0);
+        let rotated_half = rot * half;
+        let pos = centre + off - rotated_half;
+        painter.add(egui::Shape::Text(egui::epaint::TextShape {
+            pos,
+            galley,
+            underline: egui::Stroke::NONE,
+            fallback_color: col,
+            override_text_color: Some(col),
+            opacity_factor: 1.0,
+            angle,
+        }));
+    }
+}
+
 /// Top-left anchored text with drop shadow (debug/chat lines).
 fn text_shadow_tl(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32, color: egui::Color32) {
     let font = pixel_font(size);
@@ -2109,12 +2262,17 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
     let t = ctx.input(|i| i.time);
     let splash = splash_phrases[((t / 3.5) as usize) % splash_phrases.len()];
     let bob = ((t * 5.0).sin() * 2.0) as f32;
-    text_shadow_center(
-        &painter,
+    let splash_painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("title_splash"),
+    ));
+    text_rotated_shadow_center(
+        &splash_painter,
         egui::pos2(screen.center().x + 225.0, logo_y + 46.0 + bob),
         splash,
         15.0,
         egui::Color32::YELLOW,
+        -0.32,
     );
     text_shadow_center(
         &painter,
@@ -2135,6 +2293,9 @@ fn ui_title(game: &mut Game, ctx: &egui::Context) {
             }
             if vanilla_button(ui, 400.0, "Multiplayer", true) {
                 game.screen = UiScreen::Multiplayer;
+            }
+            if vanilla_button(ui, 400.0, "Minecraft Realms", true) {
+                game.screen = UiScreen::Realms;
             }
             ui.horizontal(|ui| {
                 if vanilla_button(ui, 197.0, "Options...", true) {
@@ -2665,6 +2826,25 @@ fn ui_options(game: &mut Game, ctx: &egui::Context) {
                 if vanilla_slider(ui, &mut rd, 2.0, 10.0, &rd_label) {
                     game.render_distance = rd.round() as i32;
                 }
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Video Settings...", true) {
+                        game.screen = UiScreen::Video;
+                    }
+                    if vanilla_button_small(ui, 252.0, "Music & Sounds...", true) {
+                        game.screen = UiScreen::Sounds;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if vanilla_button_small(ui, 252.0, "Language...", true) {
+                        game.screen = UiScreen::Language;
+                    }
+                    if vanilla_button_small(ui, 252.0, "Controls...", true) {
+                        game.screen = UiScreen::Controls;
+                    }
+                });
+                if vanilla_button_small(ui, 252.0, "Credits", true) {
+                    game.screen = UiScreen::Credits;
+                }
                 let dbg = if game.debug { "Debug Overlay (F3): ON" } else { "Debug Overlay (F3): OFF" };
                 if vanilla_button_small(ui, 320.0, dbg, true) {
                     game.debug = !game.debug;
@@ -2704,6 +2884,460 @@ fn ui_options(game: &mut Game, ctx: &egui::Context) {
     }
 }
 
+// ------------------------------------------------------------------ //
+// Additional vanilla screens: Realms, Video, Sounds, Language,
+// Controls, Credits, Advancements, Statistics.
+
+fn settings_back_button(game: &mut Game, ctx: &egui::Context) -> bool {
+    // Returns true when Done was clicked; caller decides navigation.
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("settings_done"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            if vanilla_button(ui, 260.0, "Done", true) {
+                clicked = true;
+            }
+        });
+    let _ = game;
+    clicked
+}
+
+fn ui_realms(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Minecraft Realms");
+    let mut ok_clicked = false;
+    egui::Area::new(egui::Id::new("realms_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Realms are not available in this build.").font(pixel_font(14.0)).color(egui::Color32::WHITE));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Realms are private servers hosted by Mojang.\nUse Multiplayer (LAN or internet) instead.")
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::from_gray(190)),
+                    );
+                });
+            });
+        });
+    egui::Area::new(egui::Id::new("realms_ok"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -64.0])
+        .show(ctx, |ui| {
+            if vanilla_button(ui, 260.0, "OK", true) {
+                ok_clicked = true;
+            }
+        });
+    if ok_clicked {
+        game.screen = UiScreen::Title;
+    }
+}
+
+fn ui_video(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Video Settings");
+    egui::Area::new(egui::Id::new("video_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let mut rd = game.render_distance as f32;
+                let rd_label = format!("Render Distance: {} chunks", rd.round() as i32);
+                if vanilla_slider(ui, &mut rd, 2.0, 10.0, &rd_label) {
+                    game.render_distance = rd.round() as i32;
+                }
+                ui.horizontal(|ui| {
+                    let g = if game.graphics_fancy { "Graphics: Fancy" } else { "Graphics: Fast" };
+                    if vanilla_button_small(ui, 252.0, g, true) {
+                        game.graphics_fancy = !game.graphics_fancy;
+                        // Dirty all chunk meshes so AO/fog changes apply now.
+                        for k in game.world.as_ref().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
+                            game.dirty_chunks.insert(k);
+                        }
+                    }
+                    let s = if game.smooth_lighting { "Smooth Lighting: ON" } else { "Smooth Lighting: OFF" };
+                    if vanilla_button_small(ui, 252.0, s, true) {
+                        game.smooth_lighting = !game.smooth_lighting;
+                        for k in game.world.as_ref().map(|w| w.chunks.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
+                            game.dirty_chunks.insert(k);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let c = if game.clouds_on { "Clouds: ON" } else { "Clouds: OFF" };
+                    if vanilla_button_small(ui, 252.0, c, true) {
+                        game.clouds_on = !game.clouds_on;
+                    }
+                    let p = ["Particles: All", "Particles: Decreased", "Particles: Minimal"][game.particles as usize % 3];
+                    if vanilla_button_small(ui, 252.0, p, true) {
+                        game.particles = (game.particles + 1) % 3;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let gs = ["GUI Scale: Auto", "GUI Scale: 1", "GUI Scale: 2", "GUI Scale: 3"][game.gui_scale as usize % 4];
+                    if vanilla_button_small(ui, 252.0, gs, true) {
+                        game.gui_scale = (game.gui_scale + 1) % 4;
+                        let zoom = match game.gui_scale {
+                            0 => 1.0,
+                            1 => 0.8,
+                            2 => 1.05,
+                            _ => 1.3,
+                        };
+                        ctx.set_zoom_factor(zoom);
+                    }
+                    let fps_list = [10usize, 30, 60, 120, 180, 260];
+                    let cur = fps_list[game.max_fps_idx.min(5)];
+                    let fps_label = if cur >= 260 {
+                        "Max Framerate: Unlimited".to_string()
+                    } else {
+                        format!("Max Framerate: {cur}")
+                    };
+                    if vanilla_button_small(ui, 252.0, &fps_label, true) {
+                        game.max_fps_idx = (game.max_fps_idx + 1) % fps_list.len();
+                    }
+                });
+                let fs = if game.fullscreen { "Fullscreen: ON" } else { "Fullscreen: OFF" };
+                if vanilla_button_small(ui, 252.0, fs, true) {
+                    game.fullscreen = !game.fullscreen;
+                    game.pending_fullscreen = true;
+                }
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_sounds(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Music & Sound Options");
+    egui::Area::new(egui::Id::new("sounds_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                let categories = [
+                    "Master Volume",
+                    "Music",
+                    "Records",
+                    "Weather",
+                    "Blocks",
+                    "Hostile Creatures",
+                    "Neutral Creatures",
+                    "Players",
+                    "Ambient",
+                    "Voice",
+                ];
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    for (i, cat) in categories.iter().enumerate() {
+                        let v = game.sound_volumes[i];
+                        let label = format!("{cat}: {:.0}%", v * 100.0);
+                        vanilla_slider(ui, &mut game.sound_volumes[i], 0.0, 1.0, &label);
+                    }
+                });
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_language(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Language");
+    let mut notice = game.lang_notice;
+    egui::Area::new(egui::Id::new("language_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.set_width(500.0);
+                    let languages = [
+                        "English (US)",
+                        "English (UK)",
+                        "Deutsch",
+                        "Español",
+                        "Français",
+                        "Italiano",
+                        "Português",
+                        "Nederlands",
+                        "Polski",
+                    ];
+                    for (i, lang) in languages.iter().enumerate() {
+                        let selected = i == 0;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(500.0, 28.0),
+                            egui::Sense::click(),
+                        );
+                        let painter = ui.painter();
+                        if selected {
+                            painter.rect_stroke(
+                                rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let shown = if selected {
+                            format!("> {lang}")
+                        } else {
+                            lang.to_string()
+                        };
+                        text_shadow_tl(
+                            &painter,
+                            rect.left_top() + egui::vec2(8.0, 6.0),
+                            &shown,
+                            12.0,
+                            egui::Color32::WHITE,
+                        );
+                        if resp.clicked() && i != 0 {
+                            notice = true;
+                        }
+                    }
+                });
+                if notice {
+                    ui.label(
+                        egui::RichText::new("Only English is available in this build.")
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::YELLOW),
+                    );
+                }
+            });
+        });
+    game.lang_notice = notice;
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn key_name(code: KeyCode) -> String {
+    match code {
+        KeyCode::Space => "Space".to_string(),
+        KeyCode::ShiftLeft => "L Shift".to_string(),
+        KeyCode::ShiftRight => "R Shift".to_string(),
+        KeyCode::ControlLeft => "L Ctrl".to_string(),
+        KeyCode::ControlRight => "R Ctrl".to_string(),
+        KeyCode::AltLeft | KeyCode::AltRight => "Alt".to_string(),
+        KeyCode::Escape => "Esc".to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        _ => {
+            let s = format!("{code:?}");
+            s.strip_prefix("Key")
+                .or_else(|| s.strip_prefix("Digit"))
+                .unwrap_or(&s)
+                .to_string()
+        }
+    }
+}
+
+fn ui_controls(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Controls");
+    let rows: Vec<(u8, &str, KeyCode)> = vec![
+        (0, "Forward", game.key_forward),
+        (1, "Back", game.key_back),
+        (2, "Left", game.key_left),
+        (3, "Right", game.key_right),
+        (4, "Jump", game.key_jump),
+        (5, "Sneak", game.key_sneak),
+        (6, "Sprint", game.key_sprint),
+        (7, "Inventory", game.key_inventory),
+        (8, "Chat", game.key_chat),
+        (9, "Debug Overlay", game.key_debug),
+    ];
+    let mut capture: Option<u8> = game.capturing_key;
+    egui::Area::new(egui::Id::new("controls_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.set_width(500.0);
+                    for (id, label, code) in &rows {
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(300.0, 30.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            text_shadow_tl(
+                                &painter,
+                                rect.left_top() + egui::vec2(4.0, 7.0),
+                                label,
+                                12.0,
+                                egui::Color32::WHITE,
+                            );
+                            let btn_text = if capture == Some(*id) {
+                                "...".to_string()
+                            } else {
+                                key_name(*code)
+                            };
+                            if vanilla_button_small(ui, 180.0, &btn_text, true) {
+                                capture = Some(*id);
+                            }
+                        });
+                    }
+                });
+                if capture.is_some() {
+                    ui.label(
+                        egui::RichText::new("Press a key to bind (Esc cancels).")
+                            .font(pixel_font(11.0))
+                            .color(egui::Color32::YELLOW),
+                    );
+                }
+            });
+        });
+    game.capturing_key = capture;
+    if settings_back_button(game, ctx) {
+        game.capturing_key = None;
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_credits(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Credits");
+    egui::Area::new(egui::Id::new("credits_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(560.0);
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    ui.set_width(540.0);
+                    let lines = [
+                        "Minecraft Rust Edition",
+                        "",
+                        "A clean-room Rust reimplementation of",
+                        "Minecraft Java Edition, in English,",
+                        "with vanilla UI/UX.",
+                        "",
+                        "Lead Developer",
+                        "Andy Methion",
+                        "",
+                        "Original Game",
+                        "Minecraft by Mojang AB",
+                        "",
+                        "Default Textures",
+                        "Faithful 32x by the Faithful Resource Pack team",
+                        "https://faithfulpack.net (Faithful License v4)",
+                        "",
+                        "Pixel Font",
+                        "Press Start 2P by CodeMan38 (SIL OFL 1.1)",
+                        "",
+                        "Libraries",
+                        "wgpu, winit, egui, glam, serde_json, zip, image",
+                        "",
+                        "Not affiliated with Mojang or Microsoft.",
+                        "Minecraft is a trademark of Mojang AB.",
+                    ];
+                    for line in lines {
+                        ui.label(
+                            egui::RichText::new(line)
+                                .font(pixel_font(12.0))
+                                .color(egui::Color32::WHITE),
+                        );
+                    }
+                });
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Options;
+    }
+}
+
+fn ui_advancements(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Advancements");
+    let has_log = game.inventory.slots.iter().flatten().any(|s| s.block_id == block::LOG);
+    let has_diamond = game.inventory.slots.iter().flatten().any(|s| s.block_id == block::DIAMOND_ORE);
+    let has_ice = game.inventory.slots.iter().flatten().any(|s| s.block_id == block::BRITTLE_ICE || s.block_id == block::CALCITE);
+    let entries: Vec<(&str, &str, bool)> = vec![
+        ("Getting Wood", "Punch a tree", game.stat_broken > 0 || has_log),
+        ("Benchmarking", "Place a block", game.stat_placed > 0),
+        ("Taking Inventory", "Open your inventory", game.stat_opened_inventory),
+        ("Diamonds!", "Obtain diamonds", has_diamond),
+        ("Deep Freeze", "Find ice-cave blocks (26.4)", has_ice),
+    ];
+    egui::Area::new(egui::Id::new("advancements_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(560.0);
+                for (name, desc, done) in &entries {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        let fill = if *done {
+                            egui::Color32::from_rgb(160, 120, 30)
+                        } else {
+                            egui::Color32::from_rgb(90, 90, 90)
+                        };
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(1.5, egui::Color32::BLACK),
+                            egui::StrokeKind::Inside,
+                        );
+                        text_shadow_center(
+                            &painter,
+                            rect.center(),
+                            &name[..1],
+                            14.0,
+                            egui::Color32::WHITE,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(*name).font(pixel_font(12.0)).color(egui::Color32::WHITE));
+                            ui.label(
+                                egui::RichText::new(*desc)
+                                    .font(pixel_font(11.0))
+                                    .color(egui::Color32::from_gray(180)),
+                            );
+                        });
+                    });
+                }
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Game;
+    }
+}
+
+fn ui_statistics(game: &mut Game, ctx: &egui::Context) {
+    screen_heading(ctx, "Statistics");
+    let secs = game.stat_play_time as u64;
+    let play = if secs >= 3600 {
+        format!("{}h {}m {}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    };
+    let rows: Vec<(String, String)> = vec![
+        ("Play Time".into(), play),
+        ("Distance Walked".into(), format!("{:.0} m", game.stat_distance)),
+        ("Blocks Broken".into(), game.stat_broken.to_string()),
+        ("Blocks Placed".into(), game.stat_placed.to_string()),
+        ("Deaths".into(), game.stat_deaths.to_string()),
+        ("Players Online".into(), (game.remote.len() + 1).to_string()),
+    ];
+    egui::Area::new(egui::Id::new("statistics_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -24.0])
+        .show(ctx, |ui| {
+            ui.group(|ui| {
+                ui.set_width(520.0);
+                for (label, value) in &rows {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(270.0, 24.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        text_shadow_tl(&painter, rect.left_top() + egui::vec2(4.0, 4.0), label, 12.0, egui::Color32::WHITE);
+                        ui.label(egui::RichText::new(value).font(pixel_font(12.0)).color(egui::Color32::YELLOW));
+                    });
+                }
+            });
+        });
+    if settings_back_button(game, ctx) {
+        game.screen = UiScreen::Game;
+    }
+}
+
 fn ui(game: &mut Game, ctx: &egui::Context) {
     if !game.connected {
         if game.connecting {
@@ -2730,9 +3364,33 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             UiScreen::DirectConnect => ui_direct_connect(game, ctx),
             UiScreen::AddServer => ui_add_server(game, ctx),
             UiScreen::Options => ui_options(game, ctx),
+            UiScreen::Video => ui_video(game, ctx),
+            UiScreen::Sounds => ui_sounds(game, ctx),
+            UiScreen::Language => ui_language(game, ctx),
+            UiScreen::Controls => ui_controls(game, ctx),
+            UiScreen::Credits => ui_credits(game, ctx),
+            UiScreen::Realms => ui_realms(game, ctx),
+            UiScreen::Advancements => ui_advancements(game, ctx),
+            UiScreen::Statistics => ui_statistics(game, ctx),
             UiScreen::Game => {}
         }
         return;
+    }
+
+    match game.screen {
+        UiScreen::Options => {
+            ui_options(game, ctx);
+            return;
+        }
+        UiScreen::Advancements => {
+            ui_advancements(game, ctx);
+            return;
+        }
+        UiScreen::Statistics => {
+            ui_statistics(game, ctx);
+            return;
+        }
+        _ => {}
     }
 
     // Crosshair (white with a black shadow pass, like the invert crosshair).
@@ -3166,7 +3824,7 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
             egui::Color32::from_black_alpha(150),
         );
         let c = ctx.screen_rect().center();
-        text_shadow_center(&painter, egui::pos2(c.x, c.y - 130.0), "Game Menu", 22.0, egui::Color32::WHITE);
+        text_shadow_center(&painter, egui::pos2(c.x, c.y - 178.0), "Game Menu", 22.0, egui::Color32::WHITE);
         egui::Area::new(egui::Id::new("pause_buttons"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
@@ -3175,9 +3833,23 @@ fn ui(game: &mut Game, ctx: &egui::Context) {
                     if vanilla_button(ui, 400.0, "Back to Game", true) {
                         game.menu_open = false;
                     }
+                    if vanilla_button(ui, 400.0, "Advancements", true) {
+                        game.screen = UiScreen::Advancements;
+                    }
+                    if vanilla_button(ui, 400.0, "Statistics", true) {
+                        game.screen = UiScreen::Statistics;
+                    }
                     if vanilla_button(ui, 400.0, "Options...", true) {
                         game.options_from_pause = true;
                         game.screen = UiScreen::Options;
+                    }
+                    if game.is_singleplayer {
+                        let lan_label = if game.lan_opened { "LAN World: Open" } else { "Open to LAN" };
+                        if vanilla_button(ui, 400.0, lan_label, !game.lan_opened) {
+                            game.lan_opened = true;
+                            let port = game.address.rsplit(':').next().unwrap_or("25565").to_string();
+                            game.push_chat("Server", &format!("Local game hosted on port {port} (LAN discovery on)"));
+                        }
                     }
                     if vanilla_button(ui, 400.0, "Save and Quit to Title", true) {
                         game.pending_disconnect = true;
@@ -3417,7 +4089,24 @@ impl App {
     }
 
     fn frame(&mut self) {
+        // Optional framerate cap (Video Settings): skip rendering
+        // until the frame budget is due again.
+        {
+            let limits = [10.0f32, 30.0, 60.0, 120.0, 180.0, 260.0];
+            let limit = limits[self.game.max_fps_idx.min(5)];
+            if limit < 260.0 && self.last_frame.elapsed().as_secs_f32() < 1.0 / limit {
+                return;
+            }
+        }
         let Some(window) = self.window.clone() else { return };
+        if self.game.pending_fullscreen {
+            self.game.pending_fullscreen = false;
+            if self.game.fullscreen {
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            } else {
+                window.set_fullscreen(None);
+            }
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.1);
         self.last_frame = now;
@@ -3510,15 +4199,15 @@ impl App {
         let sneaking_view = self.game.connected
             && !self.game.flying
             && self.game.gamemode != GameMode::Spectator
-            && self.game.keys.contains(&KeyCode::ShiftLeft);
+            && self.game.keys.contains(&self.game.key_sneak);
         if sneaking_view {
             eye.y -= 0.09;
         }
         // Sprint FOV kick (modern-style: +8% while sprinting forward).
         {
             let sprinting = self.game.connected
-                && (self.game.keys.contains(&KeyCode::ControlLeft) || self.game.sprint_lock)
-                && self.game.keys.contains(&KeyCode::KeyW);
+                && (self.game.keys.contains(&self.game.key_sprint) || self.game.sprint_lock)
+                && self.game.keys.contains(&self.game.key_forward);
             let target_fov = if sprinting { self.game.fov_deg * 1.08 } else { self.game.fov_deg };
             self.game.fov_current += (target_fov - self.game.fov_current) * (dt * 9.0).min(1.0);
         }
@@ -3547,6 +4236,10 @@ impl App {
         if !self.game.connected {
             fog_near = 26.0;
             fog_far = 62.0;
+        }
+        if !self.game.graphics_fancy {
+            fog_far *= 0.6;
+            fog_near = fog_near.min(fog_far * 0.7);
         }
         let uniforms = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),

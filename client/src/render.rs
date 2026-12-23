@@ -207,7 +207,7 @@ pub struct ChunkMeshData {
     pub bounds_max: Vec3,
 }
 
-pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas) -> Option<ChunkMeshData> {
+pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas, smooth: bool) -> Option<ChunkMeshData> {
     let chunk = world.chunk(cx, cz)?;
     let mut verts: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -268,6 +268,9 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas) -> Optio
                         block::is_opaque(world.get_block(p)) as u32
                     };
                     let ao_for = |corner: [f32; 3]| -> f32 {
+                        if !smooth {
+                            return 1.0;
+                        }
                         let su = if axis_coord(corner, u_axis) < 0.5 { -1 } else { 1 };
                         let sv = if axis_coord(corner, v_axis) < 0.5 { -1 } else { 1 };
                         let side1 = np.offset(u_axis.0 * su, u_axis.1 * su, u_axis.2 * su);
