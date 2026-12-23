@@ -225,14 +225,17 @@ fn vanilla_189_status_login_chunks_movement_keepalive_chat() {
     write_string(&mut login, "VanillaTester");
     c.send(0x00, &login);
 
-    // Login Success (0x02): UUID + username.
+    // Login Success (0x02): UUID as dashed string + username
+    // (the real 1.8.9 format — verified against the vanilla
+    // client, which rejects the raw-16-byte form).
     let (_, payload) = c
         .read_until(Instant::now() + Duration::from_secs(10), |id, _| id == 0x02)
         .expect("login success");
     {
         let mut r = P { b: &payload, p: 0 };
         let _ = r.varint();
-        let _uuid = r.take(16);
+        let uuid = r.string();
+        assert_eq!(uuid.len(), 36, "dashed UUID string: {uuid}");
         assert_eq!(r.string(), "VanillaTester");
     }
     // Join Game (0x01).
@@ -245,11 +248,14 @@ fn vanilla_189_status_login_chunks_movement_keepalive_chat() {
         let _ = r.varint();
         let eid = r.i32be();
         assert!(eid > 0, "entity id should be positive");
+        // Real 1.8.9 order: dimension-type byte (hardcore bit),
+        // dimension id byte, gamemode, max players, difficulty
+        // string, reduced-debug bool.
+        assert_eq!(r.u8(), 0, "overworld dimension type");
+        assert_eq!(r.u8(), 0, "overworld dimension id");
         let _gamemode = r.u8();
-        assert_eq!(r.u8(), 0, "dimension should be overworld (2D?)");
-        let _difficulty = r.u8();
         let _max = r.u8();
-        assert_eq!(r.string(), "default");
+        assert_eq!(r.string(), "NORMAL");
         let _ = r.bool_();
     }
     // Player Position And Look (0x08).
@@ -278,7 +284,8 @@ fn vanilla_189_status_login_chunks_movement_keepalive_chat() {
         let mask = r.i16be();
         assert_ne!(mask, 0, "chunk must contain sections");
         let size = r.varint() as usize;
-        assert_eq!(size, r.b.len() - r.p, "chunk size field must cover the rest");
+        // Size covers sections + light + biome array (1.8.9 layout).
+        assert_eq!(size, r.b.len() - r.p, "chunk size must cover the rest");
     }
 
     // Movement: Player Position and Look +2x, then expect movement

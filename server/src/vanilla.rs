@@ -249,25 +249,34 @@ pub fn join_game_packet(
     dimension: i32,
     max_players: u8,
 ) -> Vec<u8> {
+    // Real 1.8.9 layout: entity id, dimension-type byte with
+    // the hardcore bit (0x08) packed in, dimension id byte,
+    // gamemode byte, max players byte, difficulty as a STRING,
+    // reduced-debug bool. (The caller passes gamemode with the
+    // hardcore bit pre-merged for legacy reasons; unpack it.)
+    let hardcore_bit = gamemode & 8;
+    let clean_mode = gamemode & 7;
     let mut p = Vec::new();
     write_varint(&mut p, 0x01);
     p.extend_from_slice(&(entity_id as i32).to_be_bytes());
-    p.push(gamemode);
+    p.push((dimension as u8) | hardcore_bit);
     p.push(dimension as i8 as u8);
-    p.push(2); // difficulty: normal
+    p.push(clean_mode);
     p.push(max_players);
-    write_string(&mut p, "default");
+    write_string(&mut p, "NORMAL");
     p.push(0); // reduced debug info
     p
 }
 
 pub fn respawn_packet(dimension: i32, gamemode: u8) -> Vec<u8> {
+    // Real 1.8.9 Respawn: dimension id int, gamemode byte,
+    // dimension-type byte, difficulty STRING.
     let mut p = Vec::new();
     write_varint(&mut p, 0x07);
     p.extend_from_slice(&dimension.to_be_bytes());
-    p.push(2);
-    p.push(gamemode);
-    write_string(&mut p, "default");
+    p.push(gamemode & 7);
+    p.push(dimension as u8);
+    write_string(&mut p, "NORMAL");
     p
 }
 
@@ -355,7 +364,11 @@ pub fn spawn_player_packet(
     p.extend_from_slice(&((pos.z * 32.0) as i32).to_be_bytes());
     p.push(angle_byte(yaw));
     p.push(angle_byte(pitch));
-    p.push(0x7f); // empty metadata
+    // Metadata must not be empty: a.readWatchableObjects returns
+    // null for a bare terminator and the client handler then
+    // NPEs dereferencing its watcher. Send the shared flags
+    // entry (index 0, byte type, value 0) like a vanilla server.
+    p.extend_from_slice(&[0x00, 0x00, 0x7f]);
     p
 }
 
@@ -373,7 +386,7 @@ pub fn spawn_mob_packet(entity_id: u32, mob_type: u8, pos: Vec3, yaw: f32, pitch
     p.extend_from_slice(&0i16.to_be_bytes());
     p.extend_from_slice(&0i16.to_be_bytes());
     p.extend_from_slice(&0i16.to_be_bytes());
-    p.push(0x7f);
+    p.extend_from_slice(&[0x00, 0x00, 0x7f]); // flags entry + terminator (see spawn_player_packet)
     p
 }
 
@@ -409,65 +422,54 @@ pub fn destroy_entities_packet(ids: &[u32]) -> Vec<u8> {
 /// Encode one 16x16 chunk column in the 1.8.9 Chunk Data format:
 /// ground-up continuous, 4-bit palettes (rare ids collapse to
 /// stone), full block/sky light so vanilla clients see it lit.
-pub fn chunk_data_packet(cx: i32, cz: i32, chunk: &Chunk) -> Vec<u8> {
-    let mut sections_data: Vec<u8> = Vec::new();
+pub fn chunk_data_packet(cx: i32, cz: i32, chunk: &Chunk, dimension: i32) -> Vec<u8> {
+    // 1.8.9 wire layout (verified against the real client):
+    // per section in the mask, 4096 little-endian u16 global
+    // block-state ids; then every section's block light (2048
+    // bytes), then sky light (2048, unless the dimension has no
+    // skylight), then the 256-byte biome array — all inside the
+    // varint-sized byte array.
+    let has_skylight = dimension != -1;
+    let biome_byte: u8 = match dimension {
+        -1 => 35, // nether wastes
+        1 => 9,   // the end
+        _ => 1,   // plains
+    };
+    let mut data: Vec<u8> = Vec::new();
     let mut bitmask: u16 = 0;
-    for sec_idx in 0..16 {
-        let Some(section) = &chunk.sections[sec_idx] else {
-            continue;
-        };
-        // Distinct ids by frequency (cap palette at 16 incl. stone).
-        let mut counts: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
-        for id in section.data.iter() {
-            if *id != block::AIR {
-                *counts.entry(*id).or_default() += 1;
-            }
-        }
-        if counts.is_empty() {
+    let mut present: Vec<&minecraft_common::world::Section> = Vec::new();
+    for (sec_idx, section) in chunk.sections.iter().enumerate() {
+        let Some(section) = section else { continue };
+        if section.data.iter().all(|id| *id == block::AIR) {
             continue;
         }
         bitmask |= 1 << sec_idx;
-        let mut palette: Vec<u16> = counts.keys().copied().collect();
-        palette.sort_unstable();
-        // Keep the 15 most frequent; the rest render as stone (index 15).
-        if palette.len() > 15 {
-            let mut by_freq: Vec<(u16, u32)> = counts.iter().map(|(k, v)| (*k, *v)).collect();
-            by_freq.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
-            palette = by_freq.into_iter().take(15).map(|(k, _)| k).collect();
-            palette.push(block::STONE);
-        }
-        let index_of = |id: u16| -> usize {
-            palette.iter().position(|p| *p == id).unwrap_or(palette.len() - 1)
-        };
-        sections_data.push(4); // bits per block
-        write_varint(&mut sections_data, palette.len() as i32);
-        for id in &palette {
-            write_varint(&mut sections_data, legacy_state(*id) as i32);
-        }
-        // Nibble-packed indices, even index in the low nibble.
-        for pair in section.data.chunks(2) {
-            let lo = index_of(pair[0]) as u8;
-            let hi = if pair.len() > 1 { index_of(pair[1]) as u8 } else { 0 };
-            sections_data.push(lo | (hi << 4));
-        }
-        // Block light (all 15) + sky light (all 15).
-        sections_data.extend(std::iter::repeat(0xffu8).take(2048));
-        sections_data.extend(std::iter::repeat(0xffu8).take(2048));
+        present.push(section);
     }
+    for section in &present {
+        for id in section.data.iter() {
+            data.extend_from_slice(&(legacy_state(*id) as u16).to_le_bytes());
+        }
+    }
+    for _ in &present {
+        data.extend(std::iter::repeat(0xffu8).take(2048)); // block light
+    }
+    if has_skylight {
+        for _ in &present {
+            data.extend(std::iter::repeat(0xffu8).take(2048)); // sky light
+        }
+    }
+    data.extend(std::iter::repeat(biome_byte).take(256));
     let mut p = Vec::new();
     write_varint(&mut p, 0x21);
     p.extend_from_slice(&cx.to_be_bytes());
     p.extend_from_slice(&cz.to_be_bytes());
     p.push(1); // ground-up continuous
     p.extend_from_slice(&bitmask.to_be_bytes());
-    // Size covers sections + biome array (256 bytes of Plains=1).
-    let total = sections_data.len() + 256;
-    write_varint(&mut p, total as i32);
-    p.extend_from_slice(&sections_data);
-    p.extend(std::iter::repeat(1u8).take(256));
+    write_varint(&mut p, data.len() as i32);
+    p.extend_from_slice(&data);
     p
 }
-
 
 // ------------------------------------------------------------------ //
 // Container / furnace GUI packets (1.8.9 clientbound)
@@ -553,6 +555,7 @@ pub fn confirm_transaction_packet(window: u8, action: i16, accepted: bool) -> Ve
     p
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,7 +584,7 @@ mod tests {
     fn chunk_packet_shape() {
         let mut chunk = Chunk::empty();
         chunk.set_local(0, 64, 0, block::STONE);
-        let p = chunk_data_packet(0, 0, &chunk);
+        let p = chunk_data_packet(0, 0, &chunk, 0);
         let mut r = Reader::new(&p);
         assert_eq!(r.varint().unwrap(), 0x21);
         let _cx = r.i32().unwrap();
@@ -590,6 +593,6 @@ mod tests {
         let mask = r.u16().unwrap();
         assert_ne!(mask, 0);
         let size = r.varint().unwrap() as usize;
-        assert_eq!(size, r.remaining());
+        assert_eq!(size, r.remaining(), "size includes sections, light and biome");
     }
 }

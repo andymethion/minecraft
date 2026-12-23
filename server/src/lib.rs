@@ -912,6 +912,13 @@ impl Engine {
     }
 
     fn append_packet(&mut self, idx: usize, payload: &[u8]) {
+        if self.conns[idx].proto == ProtoKind::Vanilla189
+            && std::env::var("RS_DEBUG").is_ok()
+        {
+            let mut r = vanilla::Reader::new(payload);
+            let id = r.varint().unwrap_or(-1);
+            eprintln!("[vanilla189-out] id={id:#04x} len={}", payload.len());
+        }
         let framed = vanilla::frame_packet(payload);
         self.conns[idx].outbound.extend_from_slice(&framed);
     }
@@ -1729,7 +1736,14 @@ impl Engine {
             }
             ServerMessage::ChunkData { cx, cz, data } => {
                 match minecraft_common::world::Chunk::deserialize(data) {
-                    Ok(chunk) => vec![vanilla::chunk_data_packet(*cx, *cz, &chunk)],
+                    Ok(chunk) => {
+                        let dim = self
+                            .players
+                            .get(&self_id)
+                            .map(|p| p.dimension)
+                            .unwrap_or(0);
+                        vec![vanilla::chunk_data_packet(*cx, *cz, &chunk, dim)]
+                    }
                     Err(_) => Vec::new(),
                 }
             }
@@ -2953,10 +2967,11 @@ impl Engine {
                     s.uuid = uuid;
                     s.state = VanillaState::Play;
                 }
-                // Login Success (login state 0x02): UUID + username.
+                // Login Success (login state 0x02): UUID as a
+                // dashed 36-char string (1.8.9 format), then name.
                 let mut p = Vec::new();
                 vanilla::write_varint(&mut p, 0x02);
-                p.extend_from_slice(&uuid);
+                vanilla::write_string(&mut p, &uuid_string(&uuid));
                 vanilla::write_string(&mut p, &name);
                 self.append_packet(idx, &p);
                 // Create the player through the shared hello path;
@@ -4191,6 +4206,7 @@ impl Engine {
         for e in self.entities.values_mut() {
             let mdim = e.dimension;
             let prev_pos = e.body.pos;
+            let prev_yaw = e.body.yaw;
             e.think = e.think.saturating_sub(1);
             // The dragon flies a slow circle over the arena and
             // never despawns or lands (basics: no attacks yet).
@@ -4324,14 +4340,19 @@ impl Engine {
                 continue;
             }
 
-            move_msgs.push((mdim, ServerMessage::EntityMove {
-                entity_id: e.id,
-                pos: e.body.pos,
-                yaw: e.body.yaw,
-                pitch: e.body.pitch,
-                health: e.health,
-                on_ground: e.body.on_ground,
-            }));
+            // Only broadcast movement when something changed:
+            // idle mobs would otherwise flood every client with
+            // a teleport packet per tick.
+            if (e.body.pos - prev_pos).length_squared() > 0.0 || e.body.yaw != prev_yaw {
+                move_msgs.push((mdim, ServerMessage::EntityMove {
+                    entity_id: e.id,
+                    pos: e.body.pos,
+                    yaw: e.body.yaw,
+                    pitch: e.body.pitch,
+                    health: e.health,
+                    on_ground: e.body.on_ground,
+                }));
+            }
         }
 
         for id in despawn {
@@ -5919,6 +5940,11 @@ fn track_redstone(&mut self, dim: i32, pos: BlockPos, id: u16) {
             if let Some(p) = self.players.get_mut(&pid) {
                 p.body = body;
                 p.flying = flying;
+            }
+            if std::env::var("RS_DEBUG").is_ok() && self.tick % 100 == 0 {
+                if let Some(p) = self.players.get(&pid) {
+                    eprintln!("[dbg-pos] pid={pid} pos={:?} vel={:?} ground={}", p.body.pos, p.body.vel, p.body.on_ground);
+                }
             }
 
             // Fall damage + hunger (survival rules only).
