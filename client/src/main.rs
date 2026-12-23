@@ -297,6 +297,10 @@ struct Game {
     sim_acc: f32,
     keys: HashSet<KeyCode>,
     pending_fly_toggle: bool,
+    sprint_lock: bool,
+    last_w_press: Option<Instant>,
+    bob_phase: f32,
+    fov_current: f32,
     last_space_press: Option<Instant>,
     mouse_left: bool,
     mouse_right: bool,
@@ -418,6 +422,10 @@ struct App {
     game: Game,
     chunk_meshes: HashMap<(i32, i32), GpuMesh>,
     remote_visuals: HashMap<u32, RemoteVisual>,
+    menu_world: Option<World>,
+    menu_dirty: HashSet<(i32, i32)>,
+    menu_gen_queue: Vec<(i32, i32)>,
+    menu_time: f32,
     last_frame: Instant,
 }
 
@@ -460,6 +468,10 @@ impl App {
             sim_acc: 0.0,
             keys: HashSet::new(),
             pending_fly_toggle: false,
+            sprint_lock: false,
+            last_w_press: None,
+            bob_phase: 0.0,
+            fov_current: 75.0,
             last_space_press: None,
             mouse_left: false,
             mouse_right: false,
@@ -494,6 +506,10 @@ impl App {
             game,
             chunk_meshes: HashMap::new(),
             remote_visuals: HashMap::new(),
+            menu_world: None,
+            menu_dirty: HashSet::new(),
+            menu_gen_queue: Vec::new(),
+            menu_time: 0.0,
             last_frame: Instant::now(),
         }
     }
@@ -848,6 +864,7 @@ impl App {
             return;
         }
 
+        let pos_before_sim = self.game.body.pos;
         // Fixed-step simulation + input reporting at 20 Hz.
         self.game.sim_acc += dt;
         let mut steps = 0;
@@ -862,7 +879,7 @@ impl App {
                 intent.strafe = (k.contains(&KeyCode::KeyD) as i32 - k.contains(&KeyCode::KeyA) as i32) as f32;
                 intent.jump = k.contains(&KeyCode::Space);
                 intent.sneak = k.contains(&KeyCode::ShiftLeft);
-                intent.sprint = k.contains(&KeyCode::ControlLeft);
+                intent.sprint = k.contains(&KeyCode::ControlLeft) || self.game.sprint_lock;
                 intent.fly_up = intent.jump;
                 intent.fly_down = intent.sneak;
             }
@@ -898,6 +915,14 @@ impl App {
                 if let Some(net) = &self.game.net {
                     net.send(&ClientMessage::Ping { seq: self.game.seq as u64 });
                 }
+            }
+        }
+
+        // View bobbing phase (camera-only effect, applied at render).
+        {
+            let moved = (self.game.body.pos - pos_before_sim).length();
+            if self.game.body.on_ground && moved > 0.0001 {
+                self.game.bob_phase += moved * 3.1;
             }
         }
 
@@ -993,34 +1018,58 @@ impl App {
         }
     }
 
+    fn ensure_menu_world(&mut self) {
+        if self.menu_world.is_some() {
+            return;
+        }
+        self.menu_world = Some(World::new(1337, TargetVersion::Modern264));
+        let mut coords: Vec<(i32, i32)> = Vec::new();
+        for dx in -3..=3 {
+            for dz in -3..=3 {
+                coords.push((dx, dz));
+            }
+        }
+        coords.sort_by_key(|c| (c.0 * c.0 + c.1 * c.1) * 10 + c.0.abs().max(c.1.abs()));
+        self.menu_gen_queue = coords;
+    }
+
+    fn step_menu_world(&mut self) {
+        if self.game.connected {
+            return;
+        }
+        self.ensure_menu_world();
+        for _ in 0..2 {
+            let Some((cx, cz)) = self.menu_gen_queue.first().copied() else { break };
+            self.menu_gen_queue.remove(0);
+            if let Some(w) = &mut self.menu_world {
+                w.ensure_chunk(cx, cz);
+            }
+            self.menu_dirty.insert((cx, cz));
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                self.menu_dirty.insert((cx + dx, cz + dz));
+            }
+        }
+    }
+
     fn rebuild_some_chunk_meshes(&mut self) {
         let Some(gpu) = &self.gpu else { return };
-        let player_chunk = (
-            (self.game.body.pos.x.floor() as i32).div_euclid(16),
-            (self.game.body.pos.z.floor() as i32).div_euclid(16),
-        );
-        let mut dirty: Vec<(i32, i32)> = self.game.dirty_chunks.iter().copied().collect();
-        dirty.sort_by_key(|c| {
-            (c.0 - player_chunk.0).abs() + (c.1 - player_chunk.1).abs()
-        });
-        let device = &gpu.device;
-        let take: Vec<(i32, i32)> = dirty.into_iter().take(3).collect();
-        for key in &take {
-            self.game.dirty_chunks.remove(key);
-        }
-        for (cx, cz) in take {
-            let data: Option<ChunkMeshData> = {
-                let Some(world) = &self.game.world else { continue };
-                build_chunk(&world, cx, cz, &gpu.atlas)
-            };
-            match data {
-                Some(data) => {
-                    self.chunk_meshes.insert((cx, cz), render::create_mesh(device, &data));
-                }
-                None => {
-                    self.chunk_meshes.remove(&(cx, cz));
-                }
-            }
+        if self.game.connected {
+            let focus = self.game.body.pos;
+            rebuild_chunk_meshes_from(
+                gpu,
+                self.game.world.as_ref(),
+                &mut self.game.dirty_chunks,
+                &mut self.chunk_meshes,
+                focus,
+            );
+        } else if self.menu_world.is_some() {
+            rebuild_chunk_meshes_from(
+                gpu,
+                self.menu_world.as_ref(),
+                &mut self.menu_dirty,
+                &mut self.chunk_meshes,
+                Vec3::new(0.5, 80.0, 0.5),
+            );
         }
     }
 
@@ -1034,6 +1083,9 @@ impl App {
         match event.state {
             ElementState::Released => {
                 self.game.keys.remove(&code);
+                if code == KeyCode::KeyW {
+                    self.game.sprint_lock = false;
+                }
                 if code == KeyCode::Space {
                     // keep last_space_press for double-tap detection
                 }
@@ -1050,6 +1102,8 @@ impl App {
                         self.game.chat_open = false;
                     } else if self.game.connected {
                         self.game.menu_open = !self.game.menu_open;
+                        self.game.keys.clear();
+                        self.game.sprint_lock = false;
                     }
                     return;
                 }
@@ -1058,17 +1112,27 @@ impl App {
                 }
                 if code == KeyCode::KeyE && !self.game.chat_open {
                     self.game.inventory_open = !self.game.inventory_open;
+                    self.game.keys.clear();
                     return;
                 }
                 if code == KeyCode::KeyT && !self.game.inventory_open {
                     self.game.chat_open = true;
                     self.game.chat_text.clear();
+                    self.game.keys.clear();
                     return;
                 }
                 if self.game.chat_open || self.game.inventory_open && code != KeyCode::KeyE {
                     return;
                 }
                 match code {
+                    KeyCode::KeyW => {
+                        if let Some(tw) = self.game.last_w_press {
+                            if tw.elapsed() < Duration::from_millis(300) {
+                                self.game.sprint_lock = true;
+                            }
+                        }
+                        self.game.last_w_press = Some(Instant::now());
+                    }
                     KeyCode::Space => {
                         if let Some(t) = self.game.last_space_press {
                             if t.elapsed() < Duration::from_millis(300) {
@@ -1090,6 +1154,37 @@ impl App {
                     _ => {}
                 }
                 self.game.keys.insert(code);
+            }
+        }
+    }
+}
+
+fn rebuild_chunk_meshes_from(
+    gpu: &Gpu,
+    world: Option<&World>,
+    dirty: &mut HashSet<(i32, i32)>,
+    meshes: &mut HashMap<(i32, i32), GpuMesh>,
+    focus: Vec3,
+) {
+    let Some(world) = world else { return };
+    let player_chunk = (
+        (focus.x.floor() as i32).div_euclid(16),
+        (focus.z.floor() as i32).div_euclid(16),
+    );
+    let mut sorted: Vec<(i32, i32)> = dirty.iter().copied().collect();
+    sorted.sort_by_key(|c| (c.0 - player_chunk.0).abs() + (c.1 - player_chunk.1).abs());
+    let take: Vec<(i32, i32)> = sorted.into_iter().take(3).collect();
+    for key in &take {
+        dirty.remove(key);
+    }
+    for (cx, cz) in take {
+        let data: Option<ChunkMeshData> = build_chunk(world, cx, cz, &gpu.atlas);
+        match data {
+            Some(data) => {
+                meshes.insert((cx, cz), render::create_mesh(&gpu.device, &data));
+            }
+            None => {
+                meshes.remove(&(cx, cz));
             }
         }
     }
@@ -1468,73 +1563,150 @@ fn sun_state(time_of_day: u32) -> (f32, [f32; 3]) {
 
 fn ui(game: &mut Game, ctx: &egui::Context) {
     if !game.connected {
-        egui::Window::new("Minecraft — Rust Edition")
-            .auto_sized()
+        // ---- Launcher screen (3D panorama renders behind it) ----
+        let splash_phrases = [
+            "100% Rust !", "Aussi en 1.8.9 !", "Deep Freeze inclus !",
+            "Aucun lag, promis !", "Anti-triche intégré !", "Creuse, pose, explore !",
+            "Faithful 32× compatible !", "LAN & Internet !", "Natif, rapide, libre !",
+        ];
+        let splash_idx = ((ctx.input(|i| i.time) / 3.0) as usize) % splash_phrases.len();
+        egui::Window::new("launcher")
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.heading("MINECRAFT");
-                ui.label("Rust reimplementation · targets 1.8.9 & 26.4 \"Deep Freeze\"");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Username");
-                    ui.text_edit_singleline(&mut game.username);
-                });
-                egui::ComboBox::from_label("Edition")
-                    .selected_text(game.version.display())
-                    .show_ui(ui, |ui| {
-                        for v in TargetVersion::ALL {
-                            ui.selectable_value(&mut game.version, v, v.display());
-                        }
+                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.86).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("MINECRAFT").size(52.0).strong());
+                        ui.label(
+                            egui::RichText::new("— RUST EDITION —")
+                                .size(19.0)
+                                .color(egui::Color32::from_rgb(255, 196, 64)),
+                        );
+                        ui.label(
+                            egui::RichText::new(splash_phrases[splash_idx])
+                                .size(14.0)
+                                .color(egui::Color32::YELLOW),
+                        );
                     });
-                if !game.connected {
-                    ui.add_enabled_ui(!game.connecting, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Singleplayer").clicked() {
-                                game.pending_solo = true;
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        // Profile column.
+                        ui.group(|ui| {
+                            ui.set_width(210.0);
+                            ui.heading("Profil");
+                            ui.label("Pseudo :");
+                            ui.text_edit_singleline(&mut game.username);
+                            ui.label("Skin (PNG 64×64/64×32) :");
+                            ui.text_edit_singleline(&mut game.skin_text);
+                            if game.skin_text.trim().is_empty() {
+                                ui.small("Skin par défaut (Steve procédural)");
+                            } else {
+                                ui.small("Skin chargé au lancement");
                             }
-                            if ui.button("Connect").clicked() {
-                                game.pending_connect = true;
+                            ui.separator();
+                            ui.small(format!(
+                                "Édition : {} · protocole {} · packs format {}",
+                                game.version.display(),
+                                game.version.protocol_version(),
+                                game.version.resource_pack_format()
+                            ));
+                        });
+                        // Play column.
+                        ui.group(|ui| {
+                            ui.set_width(330.0);
+                            ui.heading("Jouer");
+                            ui.label("Édition ciblée :");
+                            ui.horizontal(|ui| {
+                                for v in TargetVersion::ALL {
+                                    let selected = game.version == v;
+                                    let fill = if selected {
+                                        egui::Color32::from_rgb(52, 140, 60)
+                                    } else {
+                                        egui::Color32::from_gray(70)
+                                    };
+                                    let btn = egui::Button::new(v.display()).fill(fill).min_size(egui::vec2(92.0, 30.0));
+                                    if ui.add(btn).clicked() {
+                                        game.version = v;
+                                    }
+                                }
+                            });
+                            ui.label("Mode de jeu :");
+                            ui.horizontal_wrapped(|ui| {
+                                for m in GameMode::ALL {
+                                    let selected = game.mode == m;
+                                    let fill = if selected {
+                                        egui::Color32::from_rgb(52, 140, 60)
+                                    } else {
+                                        egui::Color32::from_gray(70)
+                                    };
+                                    let btn = egui::Button::new(m.label()).fill(fill).min_size(egui::vec2(76.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        game.mode = m;
+                                        if m != GameMode::Survival {
+                                            game.hardcore = false;
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_enabled(
+                                game.mode == GameMode::Survival,
+                                egui::Checkbox::new(&mut game.hardcore, "Hardcore (mort définitive)"),
+                            );
+                            ui.label("Serveur :");
+                            ui.text_edit_singleline(&mut game.address);
+                            ui.label("Seed du monde solo :");
+                            ui.text_edit_singleline(&mut game.seed_text);
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(!game.connecting, |ui| {
+                                let play = egui::Button::new(
+                                    egui::RichText::new("▶  JOUER (SOLO)").size(17.0).strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(58, 160, 70))
+                                .min_size(egui::vec2(300.0, 42.0));
+                                if ui.add(play).clicked() {
+                                    game.pending_solo = true;
+                                }
+                                let conn = egui::Button::new(
+                                    egui::RichText::new("MULTIJOUEUR").size(15.0).strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(62, 70, 84))
+                                .min_size(egui::vec2(300.0, 36.0));
+                                if ui.add(conn).clicked() {
+                                    game.pending_connect = true;
+                                }
+                            });
+                            if ui.button("Scanner les serveurs LAN").clicked() {
+                                game.pending_lan_scan = true;
+                            }
+                            for addr in game.lan_results.clone() {
+                                if ui.button(format!("Serveur LAN : {addr}")).clicked() {
+                                    game.address = addr;
+                                }
                             }
                         });
                     });
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Server");
-                    ui.text_edit_singleline(&mut game.address);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Seed (solo)");
-                    ui.text_edit_singleline(&mut game.seed_text);
-                });
-                egui::ComboBox::from_label("Gamemode")
-                    .selected_text(game.mode.label())
-                    .show_ui(ui, |ui| {
-                        for m in GameMode::ALL {
-                            ui.selectable_value(&mut game.mode, m, m.label());
+                    ui.collapsing("Paramètres", |ui| {
+                        ui.add(egui::Slider::new(&mut game.fov_deg, 60.0..=110.0).text("FOV"));
+                        let mut pct = (game.sensitivity / 0.00004) as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut pct, 20..=250).text("Sensibilité souris %"))
+                            .changed()
+                        {
+                            game.sensitivity = (pct as f32) * 0.00004;
                         }
+                        ui.add(egui::Slider::new(&mut game.render_distance, 2..=10).text("Distance de rendu (chunks)"));
+                        ui.checkbox(&mut game.debug, "Overlay debug en jeu (F3)");
                     });
-                ui.checkbox(&mut game.hardcore, "Hardcore (death = permanent spectator)");
-                ui.horizontal(|ui| {
-                    ui.label("Skin PNG");
-                    ui.text_edit_singleline(&mut game.skin_text);
-                });
-                if ui.button("Scan LAN for servers").clicked() {
-                    game.pending_lan_scan = true;
-                }
-                for addr in game.lan_results.clone() {
-                    if ui.button(format!("LAN server {addr}")).clicked() {
-                        game.address = addr;
+                    ui.separator();
+                    ui.small(format!("Resource pack : {}", game.pack_name));
+                    ui.small("Dépose un pack (ex. Faithful 32× .zip) dans ./resourcepacks/ : il remplacera l'atlas 32× intégré au prochain lancement.");
+                    ui.small("Contrôles : ZQSD + souris · Espace sauter (double-tap = voler) · E inventaire · T chat · Échap menu · F3 debug");
+                    if !game.status.is_empty() {
+                        ui.colored_label(egui::Color32::YELLOW, &game.status);
                     }
-                }
-                ui.separator();
-                ui.small(format!("Resource pack: {}", game.pack_name));
-                ui.small("Drop a pack (e.g. Faithful 32x .zip) into ./resourcepacks/ to override the built-in 32x textures.");
-                ui.small("Console: --connect host:port | --solo | --mode creative|spectator|... | --hardcore | --skin file.png");
-                if !game.status.is_empty() {
-                    ui.label(&game.status);
-                }
+                });
             });
         return;
     }
@@ -1797,6 +1969,12 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.game.keys.clear();
+                self.game.sprint_lock = false;
+                self.game.mouse_left = false;
+                self.game.mouse_right = false;
+            }
             WindowEvent::RedrawRequested => self.frame(),
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -1892,9 +2070,13 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
+        self.menu_time += dt;
         self.game.fps = self.game.fps * 0.9 + (1.0 / dt.max(1e-4)) * 0.1;
 
         self.process_actions();
+        if !self.game.connected {
+            self.step_menu_world();
+        }
         let wants_keys = self.egui_ctx.wants_keyboard_input();
         self.update(dt, wants_keys);
         self.rebuild_some_chunk_meshes();
@@ -1934,20 +2116,59 @@ impl App {
         let depth = gpu.depth_view().clone();
 
         // Camera + uniforms.
-        let eye = self.game.body.eye();
-        let dir = physics::look_dir(self.game.body.yaw, self.game.body.pitch);
+        let mut eye = if self.game.connected {
+            self.game.body.eye()
+        } else {
+            let a = self.menu_time * 0.045;
+            Vec3::new(a.sin() * 22.0, 92.0, a.cos() * 22.0)
+        };
+        if self.game.connected && self.game.body.on_ground {
+            let bob = self.game.bob_phase;
+            let right_bob = physics::right_flat(self.game.body.yaw);
+            eye += right_bob * (bob * 0.5).cos() * 0.028;
+            eye.y += (bob).sin().abs() * 0.052;
+        }
+        let sneaking_view = self.game.connected
+            && !self.game.flying
+            && self.game.gamemode != GameMode::Spectator
+            && self.game.keys.contains(&KeyCode::ShiftLeft);
+        if sneaking_view {
+            eye.y -= 0.09;
+        }
+        // Sprint FOV kick (modern-style: +8% while sprinting forward).
+        {
+            let sprinting = self.game.connected
+                && (self.game.keys.contains(&KeyCode::ControlLeft) || self.game.sprint_lock)
+                && self.game.keys.contains(&KeyCode::KeyW);
+            let target_fov = if sprinting { self.game.fov_deg * 1.08 } else { self.game.fov_deg };
+            self.game.fov_current += (target_fov - self.game.fov_current) * (dt * 9.0).min(1.0);
+        }
+        let dir = if self.game.connected {
+            physics::look_dir(self.game.body.yaw, self.game.body.pitch)
+        } else {
+            (Vec3::new(0.5, 74.0, 0.5) - eye).normalize_or_zero()
+        };
         let aspect = gpu.config.width as f32 / gpu.config.height.max(1) as f32;
         let proj = render::perspective_webgpu(
-            self.game.fov_deg.to_radians(),
+            self.game.fov_current.to_radians(),
             aspect,
             0.1,
             1000.0,
         );
         let view_mat = Mat4::look_at_rh(eye, eye + dir, Vec3::Y);
         let view_proj = proj * view_mat;
-        let (brightness, sky) = sun_state(self.game.time_of_day);
-        let fog_far = (self.game.render_distance as f32 * 16.0).min(160.0);
-        let fog_near = ((self.game.render_distance - 2).max(1) as f32 * 16.0).min(fog_far * 0.7);
+        let effective_time = if self.game.connected {
+            self.game.time_of_day
+        } else {
+            ((1000.0 + self.menu_time * 25.0) % 24000.0) as u32
+        };
+        let (brightness, sky) = sun_state(effective_time);
+        let mut fog_far = (self.game.render_distance as f32 * 16.0).min(160.0);
+        let mut fog_near = ((self.game.render_distance - 2).max(1) as f32 * 16.0).min(fog_far * 0.7);
+        if !self.game.connected {
+            fog_near = 26.0;
+            fog_far = 62.0;
+        }
         let uniforms = Uniforms {
             view_proj: view_proj.to_cols_array_2d(),
             fog_color: [sky[0], sky[1], sky[2], 1.0],
@@ -1964,8 +2185,8 @@ impl App {
             label: Some("frame"),
         });
 
-        if self.game.connected {
-            // Chunks.
+        if self.game.connected || self.menu_world.is_some() {
+            // Chunks (in-game world or launcher panorama).
             let planes = render::frustum_planes(&view_proj);
             let pc = (
                 (self.game.body.pos.x.floor() as i32).div_euclid(16),
@@ -1973,7 +2194,7 @@ impl App {
             );
             let rd = self.game.render_distance;
             let keys: Vec<(i32, i32)> = self.chunk_meshes.keys().copied().collect();
-            if !keys.is_empty() {
+            {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("world"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {

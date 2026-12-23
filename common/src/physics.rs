@@ -14,10 +14,12 @@ pub const PLAYER_HALF_WIDTH: f32 = 0.3;
 pub const PLAYER_HEIGHT: f32 = 1.8;
 pub const PLAYER_EYE: f32 = 1.62;
 
-pub const GRAVITY: f32 = 28.0;
-pub const JUMP_VELOCITY: f32 = 8.6;
-pub const WALK_SPEED: f32 = 4.3;
-pub const SPRINT_SPEED: f32 = 5.6;
+// Vanilla-feel constants (blocks & seconds): gravity 0.08/tick²,
+// jump 0.42/tick, walk 0.1/tick, sprint ~0.13/tick.
+pub const GRAVITY: f32 = 32.0;
+pub const JUMP_VELOCITY: f32 = 9.0;
+pub const WALK_SPEED: f32 = 4.32;
+pub const SPRINT_SPEED: f32 = 5.61;
 pub const FLY_SPEED: f32 = 10.9;
 
 #[derive(Debug, Clone, Copy)]
@@ -297,12 +299,30 @@ pub fn drive_body(
         WALK_SPEED
     };
 
-    body.vel.x = wish.x * speed;
-    body.vel.z = wish.z * speed;
+    // Vanilla-style ground/air acceleration: horizontal velocity
+    // approaches the wish velocity exponentially instead of snapping
+    // to it. Ground control is firm, air control keeps momentum —
+    // strafing, jump direction and knockback-feel all emerge from
+    // this instead of instant velocity replacement.
+    let in_water_now = block::is_fluid(block_at(world, body.pos + Vec3::new(0.0, 0.4, 0.0)))
+        && block_at(world, body.pos + Vec3::new(0.0, 0.4, 0.0)) == block::WATER;
+    let accel_rate = if spectator || active_fly {
+        10.0
+    } else if in_water_now {
+        3.0
+    } else if body.on_ground {
+        13.0
+    } else {
+        1.7
+    };
+    let k = 1.0 - (-accel_rate * dt).exp();
+    body.vel.x += (wish.x * speed - body.vel.x) * k;
+    body.vel.z += (wish.z * speed - body.vel.z) * k;
 
     if spectator {
         // Flight is implicit; no collision, no gravity.
-        body.vel.y = (intent.fly_up as i32 - intent.fly_down as i32) as f32 * speed * 0.8;
+        let target_y = (intent.fly_up as i32 - intent.fly_down as i32) as f32 * speed * 0.8;
+        body.vel.y += (target_y - body.vel.y) * k;
         body.pos += body.vel * dt;
         body.on_ground = false;
         body.in_water = false;
@@ -310,19 +330,19 @@ pub fn drive_body(
     }
 
     if active_fly {
-        body.vel.y = (intent.fly_up as i32 - intent.fly_down as i32) as f32 * speed * 0.9;
+        let target_y = (intent.fly_up as i32 - intent.fly_down as i32) as f32 * speed * 0.9;
+        body.vel.y += (target_y - body.vel.y) * k;
         step(world, body, dt, false);
         body.on_ground = false;
         return;
     }
 
-    let in_water = block::is_fluid(block_at(world, body.pos + Vec3::new(0.0, 0.4, 0.0)))
-        && block_at(world, body.pos + Vec3::new(0.0, 0.4, 0.0)) == block::WATER;
+    let in_water = in_water_now;
     if intent.jump && body.on_ground && !in_water {
         body.vel.y = JUMP_VELOCITY;
         body.on_ground = false;
     } else if intent.jump && in_water {
-        body.vel.y = 3.6;
+        body.vel.y = 3.9;
     }
     step(world, body, dt, true);
 }

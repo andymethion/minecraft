@@ -53,237 +53,541 @@ fn px_hash(seed: u32, x: u32, y: u32) -> u32 {
     h
 }
 
-fn shade(base: [f32; 3], v: f32) -> [u8; 4] {
-    let c = |x: f32| ((x * v).clamp(0.0, 255.0)) as u8;
-    [c(base[0]), c(base[1]), c(base[2]), 255]
+
+struct PixRng(u32);
+impl PixRng {
+    fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, n: u32) -> u32 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+    fn chance(&mut self, pct: u32) -> bool {
+        self.range(100) < pct
+    }
 }
 
-/// Generate one 32x32 RGBA tile procedurally. Original art generated
-/// from per-tile patterns (noise dithering, planks seams, log rings,
-/// ore flecks, brick courses...), never copied from Mojang assets.
+type Px = [u8; 4];
+fn px(img: &mut RgbaImage, x: i32, y: i32, c: Px) {
+    if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+        img.put_pixel(x as u32, y as u32, image::Rgba(c));
+    }
+}
+fn rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, c: Px) {
+    for yy in y..y + h {
+        for xx in x..x + w {
+            px(img, xx, yy, c);
+        }
+    }
+}
+fn vary(c: Px, f: f32) -> Px {
+    [
+        (c[0] as f32 * f).clamp(0.0, 255.0) as u8,
+        (c[1] as f32 * f).clamp(0.0, 255.0) as u8,
+        (c[2] as f32 * f).clamp(0.0, 255.0) as u8,
+        c[3],
+    ]
+}
+fn crack(img: &mut RgbaImage, rng: &mut PixRng, c: Px, steps: i32) {
+    let size = img.width() as i32;
+    let mut x = rng.range(size as u32) as i32;
+    let mut y = rng.range(size as u32) as i32;
+    for _ in 0..steps {
+        px(img, x, y, c);
+        match rng.range(4) {
+            0 => x += 1,
+            1 => x -= 1,
+            2 => y += 1,
+            _ => y -= 1,
+        }
+        x = x.clamp(0, size - 1);
+        y = y.clamp(0, size - 1);
+    }
+}
+fn blob(img: &mut RgbaImage, rng: &mut PixRng, c: Px, count: u32, max_r: i32) {
+    let size = img.width() as i32;
+    for _ in 0..count {
+        let cx = rng.range(size as u32) as i32;
+        let cy = rng.range(size as u32) as i32;
+        let r = 1 + rng.range(max_r.max(1) as u32) as i32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() + dy.abs() <= r {
+                    px(img, cx + dx, cy + dy, c);
+                }
+            }
+        }
+    }
+}
+fn brickify(img: &mut RgbaImage, rng: &mut PixRng, brick: Px, mortar: Px) {
+    let size = img.width() as i32;
+    rect(img, 0, 0, size, size, mortar);
+    let row_h = 8;
+    let mut row = 0;
+    let mut y = 0;
+    while y < size {
+        let offset = if row % 2 == 0 { 0 } else { -8 };
+        let mut x = offset;
+        while x < size {
+            let w = 16;
+            let shade = 0.88 + rng.range(25) as f32 / 100.0;
+            rect(img, x + 1, y + 1, w - 1, row_h - 1, vary(brick, shade));
+            // speckle inside the brick
+            for _ in 0..5 {
+                px(img, x + 1 + rng.range((w - 2).max(1) as u32) as i32, y + 1 + rng.range((row_h - 2).max(1) as u32) as i32, vary(brick, shade * 0.82));
+            }
+            x += w;
+        }
+        y += row_h;
+        row += 1;
+    }
+}
+fn stone_overlay(img: &mut RgbaImage, rng: &mut PixRng, dark: Px, light: Px) {
+    blob(img, rng, vary(dark, 0.9), 14, 4);
+    blob(img, rng, vary(light, 1.05), 10, 3);
+    for _ in 0..5 {
+        crack(img, rng, vary(dark, 0.55), 16);
+    }
+    for _ in 0..40 {
+        let s = img.width() as i32;
+        px(img, rng.range(s as u32) as i32, rng.range(s as u32) as i32, vary(light, 1.12));
+    }
+}
+fn ore_overlay(img: &mut RgbaImage, rng: &mut PixRng, gem: Px, hi: Px) {
+    let size = img.width() as i32;
+    for _ in 0..6 {
+        let cx = 3 + rng.range((size - 6).max(1) as u32) as i32;
+        let cy = 3 + rng.range((size - 6).max(1) as u32) as i32;
+        // plus-shaped gem cluster with a bright core pixel
+        rect(img, cx - 1, cy - 1, 3, 3, gem);
+        px(img, cx - 1, cy - 1, vary(gem, 0.8));
+        px(img, cx + 1, cy + 1, vary(gem, 0.8));
+        px(img, cx, cy, hi);
+        px(img, cx - 1, cy, hi);
+        if rng.chance(50) {
+            px(img, cx + 2, cy, gem);
+            px(img, cx, cy + 2, gem);
+        }
+    }
+}
+
+/// Generate one 32x32 RGBA tile: flat-shaded base noise, then
+/// structured hand-placed detail per block type (cracks, knots,
+/// ore clusters, bark strips, brick courses, waves...). Original
+/// procedural art — never copied from game assets.
 pub fn generate_tile(name: &str, size: u32) -> RgbaImage {
     let seed = name_seed(name);
+    let mut rng = PixRng(seed ^ 0x51ab_3f9d);
     let mut img = RgbaImage::new(size, size);
-    let noise = |x: u32, y: u32| -> f32 {
-        // 0.82 .. 1.18 deterministic dither.
-        0.82 + 0.36 * (px_hash(seed, x, y) % 1000) as f32 / 1000.0
-    };
-    let speckle = |x: u32, y: u32, density: u32| -> bool {
-        px_hash(seed ^ 0x51ab, x, y) % 100 < density
-    };
+    let s = size as i32;
+    let fine = |x: u32, y: u32| -> f32 { 0.90 + 0.20 * (px_hash(seed, x, y) % 1000) as f32 / 1000.0 };
 
+    // ---- base fills ----
+    let base: Px = match name {
+        "stone" => [128, 128, 128, 255],
+        "deepslate" => [74, 74, 84, 255],
+        "dirt" | "grass_side" => [134, 96, 67, 255],
+        "grass_top" => [102, 172, 60, 255],
+        "cobblestone" => [92, 92, 92, 255],
+        "planks" => [168, 135, 82, 255],
+        "planks_dark" => [104, 78, 46, 255],
+        "log_side" => [104, 82, 50, 255],
+        "log_top" => [177, 150, 90, 255],
+        "leaves" => [48, 104, 26, 255],
+        "sand" => [219, 207, 163, 255],
+        "gravel" => [128, 124, 124, 255],
+        "glass" => [205, 232, 242, 26],
+        "water" => [46, 88, 214, 196],
+        "lava" => [224, 96, 18, 255],
+        "bedrock" => [70, 70, 70, 255],
+        "bricks" => [150, 97, 83, 255],
+        "snow" | "snow_bricks" => [242, 251, 252, 255],
+        "ice" => [158, 198, 232, 232],
+        "packed_ice" | "brittle_ice" => [128, 172, 224, 255],
+        "sandstone" => [216, 205, 160, 255],
+        "stone_bricks" => [122, 122, 122, 255],
+        "obsidian" => [28, 19, 48, 255],
+        "glowstone" => [238, 170, 60, 255],
+        "crafting_top" | "crafting_side" => [168, 135, 82, 255],
+        "furnace" => [112, 112, 112, 255],
+        "chest" => [168, 122, 52, 255],
+        "tnt_side" | "tnt_top" | "tnt_bottom" => [219, 68, 18, 255],
+        "clay" => [159, 164, 177, 255],
+        "calcite" => [226, 226, 221, 255],
+        "polished_calcite" => [218, 218, 212, 255],
+        "chiseled_packed_ice" => [138, 183, 230, 255],
+        "packed_ice_bricks" => [132, 182, 230, 255],
+        "coal_ore" | "iron_ore" | "gold_ore" | "diamond_ore" => [128, 128, 128, 255],
+        _ => [255, 0, 255, 255],
+    };
     for y in 0..size {
         for x in 0..size {
-            let n = noise(x, y);
-            let px: [u8; 4] = match name {
-                "stone" | "deepslate" => {
-                    let base = if name == "deepslate" { [70.0, 70.0, 78.0] } else { [128.0, 128.0, 128.0] };
-                    shade(base, n * if ((x + y) % 7) == 0 { 0.85 } else { 1.0 })
-                }
-                "dirt" => shade([134.0, 96.0, 67.0], n),
-                "grass_top" => shade([106.0, 176.64, 64.0], n),
-                "grass_side" => {
-                    if y < size / 4 {
-                        shade([106.0, 176.0, 64.0], n)
-                    } else if y < size / 4 + 2 + (px_hash(seed, x, 0) % 3) {
-                        shade([95.0, 159.0, 53.0], n)
-                    } else {
-                        shade([134.0, 96.0, 67.0], n)
-                    }
-                }
-                "cobblestone" => {
-                    let cell = px_hash(seed ^ 7, x / 7, y / 6) as f32 / u32::MAX as f32;
-                    let edge = (x % 7 == 0) || (y % 6 == 0);
-                    shade([120.0, 120.0, 120.0], (0.7 + cell * 0.5) * if edge { 0.72 } else { 1.0 } * n)
-                }
-                "planks" | "planks_dark" => {
-                    let dark = name == "planks_dark";
-                    let base = if dark { [107.0, 79.0, 47.0] } else { [168.0, 135.0, 82.0] };
-                    let seam = (y % (size / 4)) == 0;
-                    let joint = ((x / 9) + (y / (size / 4))) % 2 == 0 && (x % 9) == 0;
-                    shade(base, n * if seam { 0.62 } else if joint { 0.75 } else { 1.0 })
-                }
-                "log_side" => {
-                    let streak = (px_hash(seed, x, 0) % 5) as f32 / 5.0;
-                    shade([104.0, 82.0, 50.0], (0.8 + streak * 0.4) * n)
-                }
-                "log_top" => {
-                    let cx = (x as i32 - (size / 2) as i32).abs();
-                    let cy = (y as i32 - (size / 2) as i32).abs();
-                    let ring = (cx.max(cy) % 5) == 0;
-                    shade([177.0, 150.0, 90.0], if ring { 0.72 * n } else { 1.02 * n })
-                }
-                "leaves" => {
-                    if speckle(x, y, 22) {
-                        [0, 0, 0, 0]
-                    } else {
-                        shade([56.0, 118.0, 30.0], n)
-                    }
-                }
-                "sand" => shade([219.0, 207.0, 163.0], n),
-                "gravel" => {
-                    let c = (px_hash(seed, x / 3, y / 3) % 4) as f32;
-                    shade([130.0, 126.0, 126.0], (0.75 + c * 0.12) * n)
-                }
-                "glass" => {
-                    let border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-                    if border {
-                        [225.0 as u8, 242.0 as u8, 245.0 as u8, 255]
-                    } else if (x as i32 - y as i32).abs() < 2 && x < size / 2 {
-                        [255, 255, 255, 70]
-                    } else {
-                        [200.0 as u8, 230.0 as u8, 240.0 as u8, 28]
-                    }
-                }
-                "water" => {
-                    let wave = ((x + y * 2) % 16) < 3;
-                    let mut c = shade([52.0, 95.0, 218.0], n * if wave { 1.15 } else { 1.0 });
-                    c[3] = 190;
-                    c
-                }
-                "lava" => shade([230.0, 100.0, 20.0], (0.85 + ((x ^ y) % 5) as f32 * 0.05) * n),
-                "bedrock" => {
-                    let v = px_hash(seed, x / 4, y / 4) as f32 / u32::MAX as f32;
-                    shade([85.0, 85.0, 85.0], 0.55 + v * 0.8)
-                }
-                "bricks" => {
-                    let row = y / 8;
-                    let offset = if row % 2 == 0 { 0 } else { 8 };
-                    let mortar = (y % 8) == 0 || ((x + offset) % 16) == 0;
-                    if mortar {
-                        shade([188.0, 175.0, 169.0], n)
-                    } else {
-                        shade([150.0, 97.0, 83.0], n)
-                    }
-                }
-                "snow" => shade([240.0, 251.0, 251.0], n),
-                "ice" => {
-                    if speckle(x, y, 8) {
-                        [255, 255, 255, 255]
-                    } else {
-                        let mut c = shade([160.0, 200.0, 235.0], n);
-                        c[3] = 225;
-                        c
-                    }
-                }
-                "packed_ice" | "brittle_ice" => {
-                    let crack = ((x * 3 + y) % 13) == 0 || ((x + y * 5) % 17) == 0;
-                    if crack {
-                        shade([205.0, 232.0, 250.0], 1.1)
-                    } else {
-                        shade([130.0, 175.0, 225.0], n)
-                    }
-                }
-                "sandstone" => {
-                    let band = (y % 8) == 0;
-                    shade([216.0, 205.0, 160.0], if band { 0.8 * n } else { n })
-                }
-                "stone_bricks" => {
-                    let row = y / 8;
-                    let offset = if row % 2 == 0 { 0 } else { 8 };
-                    let mortar = (y % 8) == 0 || ((x + offset) % 16) == 0;
-                    if mortar {
-                        shade([96.0, 96.0, 96.0], n)
-                    } else {
-                        shade([125.0, 125.0, 125.0], n)
-                    }
-                }
-                "obsidian" => shade([27.0, 18.0, 45.0], 0.9 + n * 0.25),
-                "glowstone" => {
-                    let c = (px_hash(seed, x / 4, y / 4) % 3) as f32;
-                    shade([255.0, 200.0, 90.0], (0.85 + c * 0.1) * n)
-                }
-                "crafting_top" => {
-                    let grid = (x % 11) == 0 || (y % 11) == 0;
-                    shade([168.0, 135.0, 82.0], if grid { 0.7 * n } else { n })
-                }
-                "crafting_side" => {
-                    if y > size * 3 / 4 {
-                        shade([120.0, 95.0, 55.0], n)
-                    } else {
-                        shade([168.0, 135.0, 82.0], n)
-                    }
-                }
-                "furnace" => {
-                    if y > size / 3 && y < size * 2 / 3 && x > size / 4 && x < size * 3 / 4 {
-                        shade([40.0, 40.0, 40.0], n)
-                    } else {
-                        shade([115.0, 115.0, 115.0], n)
-                    }
-                }
-                "chest" => {
-                    if (y % 8) == 0 {
-                        shade([80.0, 55.0, 25.0], n)
-                    } else {
-                        shade([170.0, 125.0, 55.0], n)
-                    }
-                }
-                "tnt_side" => {
-                    if y < size / 4 || y > size * 3 / 4 {
-                        shade([219.0, 68.0, 18.0], n)
-                    } else {
-                        shade([235.0, 225.0, 200.0], n)
-                    }
-                }
-                "tnt_top" | "tnt_bottom" => {
-                    let cx = (x as i32 - (size / 2) as i32).abs();
-                    let cy = (y as i32 - (size / 2) as i32).abs();
-                    shade([219.0, 68.0, 18.0], if cx.max(cy) < 4 { 0.75 * n } else { n })
-                }
-                "clay" => shade([159.0, 164.0, 177.0], n),
-                "calcite" => {
-                    let vein = ((x + y * 2) % 11) == 0;
-                    shade([225.0, 225.0, 220.0], if vein { 0.88 * n } else { n })
-                }
-                "polished_calcite" => shade([220.0, 220.0, 215.0], n),
-                "chiseled_packed_ice" => {
-                    let flake = (x % 8) < 2 || (y % 8) < 2;
-                    shade([140.0, 185.0, 230.0], if flake { 1.15 * n } else { n })
-                }
-                "packed_ice_bricks" => {
-                    let row = y / 8;
-                    let offset = if row % 2 == 0 { 0 } else { 8 };
-                    let mortar = (y % 8) == 0 || ((x + offset) % 16) == 0;
-                    if mortar {
-                        shade([105.0, 150.0, 205.0], n)
-                    } else {
-                        shade([135.0, 185.0, 232.0], n)
-                    }
-                }
-                "snow_bricks" => {
-                    let row = y / 8;
-                    let offset = if row % 2 == 0 { 0 } else { 8 };
-                    let mortar = (y % 8) == 0 || ((x + offset) % 16) == 0;
-                    if mortar {
-                        shade([205.0, 225.0, 230.0], n)
-                    } else {
-                        shade([238.0, 248.0, 248.0], n)
-                    }
-                }
-                "coal_ore" | "iron_ore" | "gold_ore" | "diamond_ore" => {
-                    let ore = speckle(x, y, 14);
-                    if ore {
-                        match name {
-                            "coal_ore" => shade([25.0, 25.0, 25.0], 1.1),
-                            "iron_ore" => shade([216.0, 175.0, 147.0], n),
-                            "gold_ore" => shade([252.0, 238.0, 75.0], n),
-                            _ => shade([93.0, 236.0, 231.0], n),
-                        }
-                    } else {
-                        shade([128.0, 128.0, 128.0], n)
-                    }
-                }
-                _ => {
-                    // Missing-texture checkerboard.
-                    if ((x / 4) + (y / 4)) % 2 == 0 {
-                        [255, 0, 255, 255]
-                    } else {
-                        [0, 0, 0, 255]
-                    }
-                }
+            let f = fine(x, y);
+            let c = if name == "missing" && ((x / 4) + (y / 4)) % 2 == 1 {
+                [0, 0, 0, 255]
+            } else {
+                vary(base, f)
             };
-            img.put_pixel(x, y, image::Rgba(px));
+            img.put_pixel(x, y, image::Rgba(c));
         }
+    }
+
+    // ---- structured detail ----
+    match name {
+        "stone" | "coal_ore" | "iron_ore" | "gold_ore" | "diamond_ore" => {
+            stone_overlay(&mut img, &mut rng, [96, 96, 96, 255], [150, 150, 150, 255]);
+        }
+        "deepslate" => {
+            stone_overlay(&mut img, &mut rng, [52, 52, 64, 255], [96, 96, 110, 255]);
+            for _ in 0..8 {
+                crack(&mut img, &mut rng, [40, 40, 52, 255], 22);
+            }
+        }
+        "dirt" => {
+            blob(&mut img, &mut rng, [110, 76, 50, 255], 16, 3);
+            blob(&mut img, &mut rng, [158, 116, 82, 255], 10, 2);
+            for _ in 0..10 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                rect(&mut img, x, y, 2, 1, [140, 140, 140, 255]);
+            }
+        }
+        "grass_side" => {
+            // dirt pebbles low, jagged grass lip on top
+            blob(&mut img, &mut rng, [110, 76, 50, 255], 12, 3);
+            for x in 0..s {
+                let depth = 6 + (px_hash(seed ^ 0x9a, x as u32, 3) % 6) as i32;
+                for y in 0..depth.min(s) {
+                    let c = if y < 2 { [118, 188, 68, 255] } else { [96, 164, 56, 255] };
+                    px(&mut img, x, y, vary(c, fine(x as u32, y as u32)));
+                }
+            }
+            for _ in 0..18 {
+                let x = rng.range(s as u32) as i32;
+                let len = 2 + rng.range(5) as i32;
+                rect(&mut img, x, 4, 1, len, [80, 146, 46, 255]);
+            }
+        }
+        "grass_top" => {
+            blob(&mut img, &mut rng, [88, 156, 50, 255], 12, 4);
+            blob(&mut img, &mut rng, [124, 196, 76, 255], 8, 3);
+            for _ in 0..150 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                let c = if rng.chance(50) { [140, 210, 84, 255] } else { [74, 138, 42, 255] };
+                rect(&mut img, x, y, 1, 2, c);
+            }
+        }
+        "cobblestone" => {
+            let rows = [8, 9, 7, 8];
+            let mut y = 0;
+            let mut ri = 0;
+            while y < s && ri < rows.len() {
+                let h = rows[ri];
+                let mut x = if ri % 2 == 0 { 0 } else { -4 };
+                while x < s {
+                    let w = 8 + rng.range(5) as i32;
+                    let g = 118 + rng.range(45) as i32;
+                    let stone = [g as u8, g as u8, g as u8, 255];
+                    rect(&mut img, x + 1, y + 1, w - 1, h - 1, stone);
+                    rect(&mut img, x + 1, y + 1, w - 1, 2, vary(stone, 1.22));
+                    rect(&mut img, x + 1, y + h - 2, w - 1, 1, vary(stone, 0.62));
+                    rect(&mut img, x + w - 2, y + 1, 1, h - 1, vary(stone, 0.75));
+                    for _ in 0..3 {
+                        px(&mut img, x + 2 + rng.range((w - 3).max(1) as u32) as i32, y + 2 + rng.range((h - 3).max(1) as u32) as i32, vary(stone, 0.8));
+                    }
+                    x += w;
+                }
+                y += h;
+                ri += 1;
+            }
+        }
+        "planks" | "planks_dark" => {
+            let (light, dark) = if name == "planks" {
+                ([184, 150, 94, 255], [146, 112, 62, 255])
+            } else {
+                ([124, 94, 56, 255], [86, 62, 34, 255])
+            };
+            for row in 0..4 {
+                let y = row * 8;
+                let tint = if row % 2 == 0 { light } else { vary(light, 0.92) };
+                rect(&mut img, 0, y, s, 8, tint);
+                // grain streaks
+                for _ in 0..14 {
+                    let gy = y + 1 + rng.range(6) as i32;
+                    let gx = rng.range(s as u32) as i32;
+                    let len = 3 + rng.range(9) as i32;
+                    rect(&mut img, gx, gy, len, 1, vary(dark, 0.9));
+                }
+                // seam + butt joint + nails
+                rect(&mut img, 0, y + 7, s, 1, vary(dark, 0.55));
+                let joint = ((row * 13) % 24) + 4;
+                rect(&mut img, joint, y, 1, 8, vary(dark, 0.7));
+                px(&mut img, joint - 2, y + 4, [60, 60, 60, 255]);
+                px(&mut img, joint + 3, y + 4, [60, 60, 60, 255]);
+                if rng.chance(70) {
+                    // knot
+                    let kx = rng.range(s as u32) as i32;
+                    let ky = y + 2 + rng.range(4) as i32;
+                    rect(&mut img, kx - 1, ky - 1, 3, 3, vary(dark, 0.8));
+                    px(&mut img, kx, ky, vary(dark, 0.5));
+                }
+            }
+        }
+        "log_side" => {
+            let mut x = 0;
+            while x < s {
+                let w = 2 + rng.range(3) as i32;
+                let tint = 0.8 + rng.range(45) as f32 / 100.0;
+                rect(&mut img, x, 0, w, s, vary([112, 88, 54, 255], tint));
+                x += w;
+            }
+            for _ in 0..26 {
+                let cx = rng.range(s as u32) as i32;
+                let cy = rng.range(s as u32) as i32;
+                let len = 3 + rng.range(9) as i32;
+                rect(&mut img, cx, cy, 1, len, [72, 54, 30, 255]);
+            }
+            for _ in 0..10 {
+                let cx = rng.range(s as u32) as i32;
+                let cy = rng.range(s as u32) as i32;
+                rect(&mut img, cx, cy, 1, 2 + rng.range(4) as i32, [140, 114, 72, 255]);
+            }
+        }
+        "log_top" => {
+            for y in 0..s {
+                for x in 0..s {
+                    let d = (x - s / 2).abs().max(y - s / 2).abs();
+                    if d >= s / 2 - 2 {
+                        px(&mut img, x, y, vary([104, 82, 50, 255], fine(x as u32, y as u32)));
+                    } else if d % 4 == 0 {
+                        px(&mut img, x, y, vary([150, 122, 70, 255], fine(x as u32, y as u32)));
+                    }
+                }
+            }
+            px(&mut img, s / 2, s / 2, [130, 102, 56, 255]);
+        }
+        "leaves" => {
+            for cy in 0..(s / 4) {
+                for cx in 0..(s / 4) {
+                    if rng.chance(10) {
+                        rect(&mut img, cx * 4, cy * 4, 3, 3, [0, 0, 0, 0]);
+                    } else {
+                        let g = 0.8 + rng.range(50) as f32 / 100.0;
+                        rect(&mut img, cx * 4, cy * 4, 4, 4, vary([56, 120, 32, 255], g));
+                    }
+                }
+            }
+            blob(&mut img, &mut rng, [86, 160, 52, 255], 7, 2);
+            blob(&mut img, &mut rng, [36, 84, 20, 255], 7, 2);
+        }
+        "sand" => {
+            for _ in 0..120 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                let c = if rng.chance(50) { [196, 182, 138, 255] } else { [232, 222, 182, 255] };
+                px(&mut img, x, y, c);
+            }
+            for _ in 0..3 {
+                let y = rng.range(s as u32) as i32;
+                for x in 0..s {
+                    if (x as f32 / 4.0 + y as f32).sin() > 0.6 {
+                        px(&mut img, x, y, [204, 190, 150, 255]);
+                    }
+                }
+            }
+        }
+        "gravel" => {
+            let palette: [Px; 5] = [
+                [136, 130, 130, 255],
+                [112, 106, 104, 255],
+                [150, 140, 132, 255],
+                [128, 116, 110, 255],
+                [96, 92, 94, 255],
+            ];
+            for _ in 0..46 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                let c = palette[rng.range(5) as usize];
+                rect(&mut img, x, y, 2 + rng.range(4) as i32, 2 + rng.range(3) as i32, c);
+                px(&mut img, x, y, vary(c, 1.18));
+            }
+        }
+        "glass" => {
+            let frame = [228, 244, 250, 255];
+            rect(&mut img, 0, 0, s, 1, frame);
+            rect(&mut img, 0, s - 1, s, 1, frame);
+            rect(&mut img, 0, 0, 1, s, frame);
+            rect(&mut img, s - 1, 0, 1, s, frame);
+            // diagonal sheen
+            for i in 0..14 {
+                px(&mut img, 4 + i, 12 - i / 2, [255, 255, 255, 170]);
+                px(&mut img, 5 + i, 12 - i / 2, [255, 255, 255, 120]);
+            }
+        }
+        "water" => {
+            for y in 0..s {
+                for x in 0..s {
+                    let w = ((x as f32 * 0.35) + (y as f32 * 0.8)).sin();
+                    if w > 0.75 {
+                        px(&mut img, x, y, [96, 142, 240, 200]);
+                    }
+                }
+            }
+            blob(&mut img, &mut rng, [70, 118, 232, 196], 6, 3);
+        }
+        "lava" => {
+            blob(&mut img, &mut rng, [246, 140, 30, 255], 12, 4);
+            blob(&mut img, &mut rng, [252, 196, 60, 255], 7, 3);
+            blob(&mut img, &mut rng, [170, 60, 14, 255], 8, 3);
+            for _ in 0..5 {
+                crack(&mut img, &mut rng, [120, 40, 8, 255], 14);
+            }
+        }
+        "bedrock" => {
+            blob(&mut img, &mut rng, [38, 38, 38, 255], 14, 5);
+            blob(&mut img, &mut rng, [104, 104, 104, 255], 9, 4);
+            blob(&mut img, &mut rng, [142, 142, 142, 255], 5, 2);
+        }
+        "bricks" => brickify(&mut img, &mut rng, [152, 98, 84, 255], [188, 175, 169, 255]),
+        "stone_bricks" => brickify(&mut img, &mut rng, [126, 126, 126, 255], [92, 92, 92, 255]),
+        "packed_ice_bricks" => brickify(&mut img, &mut rng, [134, 184, 232, 255], [100, 146, 202, 255]),
+        "snow_bricks" => brickify(&mut img, &mut rng, [240, 250, 250, 255], [202, 222, 228, 255]),
+        "snow" => {
+            blob(&mut img, &mut rng, [224, 238, 246, 255], 6, 4);
+            for _ in 0..26 {
+                let x = rng.range(s as u32) as i32;
+                let y = rng.range(s as u32) as i32;
+                px(&mut img, x, y, [255, 255, 255, 255]);
+            }
+        }
+        "ice" | "packed_ice" | "brittle_ice" => {
+            blob(&mut img, &mut rng, [186, 220, 246, 255], 7, 4);
+            for _ in 0..6 {
+                crack(&mut img, &mut rng, [240, 250, 255, 255], 20);
+            }
+            if name != "ice" {
+                blob(&mut img, &mut rng, [104, 152, 210, 255], 6, 3);
+            }
+        }
+        "sandstone" => {
+            for y in (0..s).step_by(8) {
+                rect(&mut img, 0, y, s, 1, [192, 180, 138, 255]);
+            }
+            blob(&mut img, &mut rng, [200, 188, 146, 255], 8, 3);
+        }
+        "obsidian" => {
+            blob(&mut img, &mut rng, [44, 30, 74, 255], 10, 4);
+            blob(&mut img, &mut rng, [16, 10, 30, 255], 8, 3);
+            for _ in 0..14 {
+                px(&mut img, rng.range(s as u32) as i32, rng.range(s as u32) as i32, [70, 54, 110, 255]);
+            }
+        }
+        "glowstone" => {
+            for cy in 0..(s / 5) {
+                for cx in 0..(s / 5) {
+                    let c: Px = match rng.range(4) {
+                        0 => [252, 202, 88, 255],
+                        1 => [240, 168, 56, 255],
+                        2 => [255, 220, 120, 255],
+                        _ => [226, 142, 44, 255],
+                    };
+                    rect(&mut img, cx * 5, cy * 5, 5, 5, c);
+                    px(&mut img, cx * 5 + 2, cy * 5 + 2, [255, 238, 170, 255]);
+                }
+            }
+            crack(&mut img, &mut rng, [150, 92, 24, 255], 24);
+        }
+        "crafting_top" => {
+            rect(&mut img, 0, 0, s, 1, [120, 94, 54, 255]);
+            for i in 1..3 {
+                rect(&mut img, i * 11, 0, 1, s, [120, 94, 54, 255]);
+                rect(&mut img, 0, i * 11, s, 1, [120, 94, 54, 255]);
+            }
+            rect(&mut img, 11, 11, 10, 10, [188, 156, 100, 255]);
+        }
+        "crafting_side" => {
+            rect(&mut img, 0, s - 6, s, 6, [120, 94, 54, 255]);
+            // tools: hammer-ish + saw-ish silhouettes
+            rect(&mut img, 6, 8, 3, 12, [110, 84, 48, 255]);
+            rect(&mut img, 4, 5, 8, 4, [150, 150, 150, 255]);
+            rect(&mut img, 20, 10, 8, 3, [168, 168, 168, 255]);
+            rect(&mut img, 24, 13, 3, 7, [110, 84, 48, 255]);
+        }
+        "furnace" => {
+            brickify(&mut img, &mut rng, [118, 118, 118, 255], [88, 88, 88, 255]);
+            rect(&mut img, 0, 0, s, 3, [84, 84, 84, 255]);
+            rect(&mut img, 8, 10, 16, 13, [24, 24, 24, 255]);
+            rect(&mut img, 9, 11, 14, 3, [52, 52, 52, 255]);
+            rect(&mut img, 8, 23, 16, 1, [150, 150, 150, 255]);
+        }
+        "chest" => {
+            rect(&mut img, 0, 0, s, 2, [126, 90, 36, 255]);
+            rect(&mut img, 0, 9, s, 2, [126, 90, 36, 255]);
+            rect(&mut img, 0, s - 2, s, 2, [126, 90, 36, 255]);
+            rect(&mut img, 14, 10, 4, 6, [210, 200, 170, 255]);
+            px(&mut img, 15, 13, [70, 70, 70, 255]);
+            px(&mut img, 16, 13, [70, 70, 70, 255]);
+            for x in [2, s - 4] {
+                rect(&mut img, x, 0, 2, s, [110, 76, 30, 255]);
+            }
+        }
+        "tnt_side" => {
+            rect(&mut img, 0, 8, s, 16, [232, 226, 204, 255]);
+            rect(&mut img, 0, 7, s, 1, [150, 44, 12, 255]);
+            rect(&mut img, 0, 24, s, 1, [150, 44, 12, 255]);
+            for _ in 0..14 {
+                let x = 3 + rng.range((s - 8).max(1) as u32) as i32;
+                let y = 11 + rng.range(10) as i32;
+                rect(&mut img, x, y, 3, 2, [40, 32, 28, 255]);
+            }
+        }
+        "tnt_top" | "tnt_bottom" => {
+            rect(&mut img, 12, 12, 8, 8, [238, 230, 208, 255]);
+            rect(&mut img, 14, 14, 4, 4, [40, 32, 28, 255]);
+            for i in 0..5 {
+                px(&mut img, 16, 12 - i, [180, 170, 150, 255]);
+            }
+        }
+        "clay" => {
+            blob(&mut img, &mut rng, [146, 152, 166, 255], 8, 3);
+            blob(&mut img, &mut rng, [172, 178, 190, 255], 5, 2);
+        }
+        "calcite" => {
+            blob(&mut img, &mut rng, [238, 238, 232, 255], 8, 4);
+            for _ in 0..4 {
+                crack(&mut img, &mut rng, [196, 196, 190, 255], 18);
+            }
+        }
+        "polished_calcite" => {
+            blob(&mut img, &mut rng, [228, 228, 222, 255], 5, 4);
+            for _ in 0..20 {
+                px(&mut img, rng.range(s as u32) as i32, rng.range(s as u32) as i32, [200, 200, 194, 255]);
+            }
+        }
+        "chiseled_packed_ice" => {
+            // snowflake motif
+            let c = [240, 250, 255, 255];
+            for i in -7i32..=7 {
+                px(&mut img, s / 2 + i, s / 2, c);
+                px(&mut img, s / 2, s / 2 + i, c);
+                if i.abs() % 2 == 0 {
+                    px(&mut img, s / 2 + i, s / 2 + i, c);
+                    px(&mut img, s / 2 + i, s / 2 - i, c);
+                }
+            }
+            blob(&mut img, &mut rng, [116, 166, 218, 255], 5, 2);
+        }
+        "coal_ore" => ore_overlay(&mut img, &mut rng, [28, 28, 28, 255], [70, 70, 70, 255]),
+        "iron_ore" => ore_overlay(&mut img, &mut rng, [216, 175, 147, 255], [242, 210, 180, 255]),
+        "gold_ore" => ore_overlay(&mut img, &mut rng, [252, 238, 75, 255], [255, 250, 180, 255]),
+        "diamond_ore" => ore_overlay(&mut img, &mut rng, [80, 230, 225, 255], [200, 255, 250, 255]),
+        _ => {}
     }
     img
 }

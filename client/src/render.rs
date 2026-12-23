@@ -253,6 +253,34 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas) -> Optio
                     // Push one face with transformed corners.
                     let eu = (uv[2] - uv[0]) * 0.01;
                     let ev = (uv[3] - uv[1]) * 0.01;
+                    // Per-vertex ambient occlusion: sample the three
+                    // blocks touching this corner on the outer side
+                    // of the face (classic 0fps voxel AO).
+                    let (u_axis, v_axis): ((i32, i32, i32), (i32, i32, i32)) = match face.dir {
+                        (0, _, 0) => ((1, 0, 0), (0, 0, 1)),
+                        (_, 0, 0) => ((0, 0, 1), (0, 1, 0)),
+                        _ => ((1, 0, 0), (0, 1, 0)),
+                    };
+                    let axis_coord = |corner: [f32; 3], axis: (i32, i32, i32)| -> f32 {
+                        if axis.0 != 0 { corner[0] } else if axis.1 != 0 { corner[1] } else { corner[2] }
+                    };
+                    let occ = |p: minecraft_common::world::BlockPos| {
+                        block::is_opaque(world.get_block(p)) as u32
+                    };
+                    let ao_for = |corner: [f32; 3]| -> f32 {
+                        let su = if axis_coord(corner, u_axis) < 0.5 { -1 } else { 1 };
+                        let sv = if axis_coord(corner, v_axis) < 0.5 { -1 } else { 1 };
+                        let side1 = np.offset(u_axis.0 * su, u_axis.1 * su, u_axis.2 * su);
+                        let side2 = np.offset(v_axis.0 * sv, v_axis.1 * sv, v_axis.2 * sv);
+                        let corner_cell = np.offset(
+                            u_axis.0 * su + v_axis.0 * sv,
+                            u_axis.1 * su + v_axis.1 * sv,
+                            u_axis.2 * su + v_axis.2 * sv,
+                        );
+                        let (o1, o2, oc) = (occ(side1), occ(side2), occ(corner_cell));
+                        let level = if o1 == 1 && o2 == 1 { 0 } else { 3 - (o1 + o2 + oc) };
+                        [0.42, 0.62, 0.82, 1.0][level as usize]
+                    };
                     for (ci, corner) in face.corners.iter().enumerate() {
                         let pos = [
                             origin[0] + corner[0],
@@ -267,7 +295,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cz: i32, atlas: &Atlas) -> Optio
                         verts.push(Vertex {
                             pos,
                             uv: [u, v],
-                            shade: face.shade,
+                            shade: face.shade * ao_for(*corner),
                         });
                     }
                     indices.extend_from_slice(&[
